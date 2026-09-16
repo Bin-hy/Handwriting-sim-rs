@@ -92,5 +92,7 @@ export const dialogs = {
 };
 
 function joinPath(dir: string, name: string): string {
-  return dir.replace(/[\\/]+$/, "") + "\\" + name;
+  // 用正斜杠拼接：Windows 与 macOS/Linux 都接受，硬编码 "\\" 会在
+  // macOS/Linux 上生成文件名里带反斜杠的路径（…/presets\preset.json）。
+  return dir.replace(/[\\/]+$/, "") + "/" + name;
 }
