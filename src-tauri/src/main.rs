@@ -9,6 +9,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assets;
 mod params;
 mod system_fonts;
 mod updater;
@@ -90,19 +91,8 @@ fn doc_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// 资产根目录（预设/背景扫描基准）：
-/// 便携模式 = exe 旁（存在 presets/ 即认定）；开发模式回退仓库根。
-fn assets_root() -> PathBuf {
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-    {
-        if dir.join("presets").is_dir() {
-            return dir;
-        }
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
-}
+// 资产根目录（预设/背景/字体的解析基准）的统一策略见 assets 模块：
+// 只有那一处实现，core 通过参数接收根目录，避免两套规则给出不同的根。
 
 /// 渲染全部预览页并落盘 PNG。返回页面路径数组供 <img> 显示。
 /// async（线程池执行）：整页渲染耗时百毫秒级，同步执行会卡住 WebView 主线程。
@@ -229,11 +219,12 @@ fn import_document(
     })
 }
 
-/// 扫描资产根 presets/ 目录（exe 旁或仓库根），按文件名排序。
+/// 扫描资产根 presets/ 目录（便携包 exe 旁 / 开发构建的工作区 / 构建产物的 `_up_`），
+/// 按文件名排序。
 #[tauri::command]
 fn list_presets() -> Vec<PresetItem> {
     let mut items: Vec<PresetItem> = Vec::new();
-    let preset_dir = assets_root().join("presets");
+    let preset_dir = assets::presets_dir();
     if let Ok(rd) = std::fs::read_dir(&preset_dir) {
         let mut files: Vec<PathBuf> = rd
             .flatten()
@@ -256,25 +247,39 @@ fn list_presets() -> Vec<PresetItem> {
 }
 
 /// 载入预设：解析 JSON v2（兼容 Python 版），回填全部前端字段。
+/// 预设内的字体/背景相对路径按 [`assets::root`] 解析（基准只有这一处）。
 #[tauri::command]
 fn load_preset(path: String) -> Result<UiParams, String> {
-    let hp = presets::load(Path::new(path.trim())).map_err(|e| format!("载入失败：{e}"))?;
+    let hp =
+        presets::load(assets::root(), Path::new(path.trim())).map_err(|e| format!("载入失败：{e}"))?;
     Ok(UiParams::from_handwriting_params(&hp))
 }
 
-/// 保存预设到任意位置（JSON v2，路径转便携相对路径）。
+/// 保存预设到任意位置（JSON v2，资产根内的路径转便携相对路径）。
 #[tauri::command]
 fn save_preset(params: UiParams, path: String) -> Result<(), String> {
     let hp = params
         .to_handwriting_params()
         .map_err(|e| format!("参数错误：{e}"))?;
-    presets::save(&hp, Path::new(path.trim())).map_err(|e| format!("保存失败：{e}"))
+    presets::save(assets::root(), &hp, Path::new(path.trim()))
+        .map_err(|e| format!("保存失败：{e}"))
+}
+
+/// 校验参数引用的字体/背景是否存在，返回缺失项。
+/// 供前端在载入预设后提示：字体属用户自备、背景可能被移动，
+/// 缺失时渲染只会报一句路径，用户无从判断是参数错还是文件不在。
+#[tauri::command]
+fn missing_assets(params: UiParams) -> Result<Vec<presets::MissingAsset>, String> {
+    let hp = params
+        .to_handwriting_params()
+        .map_err(|e| format!("参数错误：{e}"))?;
+    Ok(presets::missing_assets(assets::root(), &hp))
 }
 
 /// 预设默认保存目录（对话框起始位置）。
 #[tauri::command]
 fn default_preset_dir() -> String {
-    assets_root().join("presets").to_string_lossy().into_owned()
+    assets::presets_dir().to_string_lossy().into_owned()
 }
 
 /// 路径存在性检查（区域打印字体校验等，对齐 Python 版 _on_region_selected）。
@@ -396,6 +401,11 @@ fn list_system_fonts() -> Vec<system_fonts::SystemFontItem> {
 
 pub fn run() {
     init_webview2_fixed_runtime();
+    eprintln!(
+        "[assets] 资产根目录：{}（命中：{}）",
+        assets::root().display(),
+        assets::root_source()
+    );
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
@@ -410,6 +420,7 @@ pub fn run() {
             list_presets,
             load_preset,
             save_preset,
+            missing_assets,
             default_preset_dir,
             path_exists,
             image_dimensions,
@@ -445,5 +456,10 @@ pub fn run() {
 }
 
 fn main() {
+    // 无界面自检：`handwrite-sim --check-assets`
+    // 打印资产根与各预设的资源解析结果，缺失时非零退出（本地排查 / CI 冒烟用）。
+    if std::env::args().skip(1).any(|a| a == "--check-assets") {
+        std::process::exit(assets::self_check());
+    }
     run()
 }

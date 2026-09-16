@@ -1903,12 +1903,35 @@ export async function selectPreset(path: string): Promise<void> {
       store.errorKind = "";
       store.errorSource = "";
     }
+    void warnMissingAssets();
     scheduleRender();
   } catch (e) {
     store.status = `载入失败：${e}`;
     store.errorBanner = `预设载入失败：${e}`;
     store.errorKind = "other";
     store.errorSource = "preset";
+  }
+}
+
+/**
+ * 提示预设里引用的字体/背景不存在。
+ *
+ * 字体因版权原因不随发布包分发、背景也可能被移动或清理；缺文件时渲染只会失败并
+ * 报一句路径，用户难以判断是参数填错还是文件不在，所以载入后主动校验一次。
+ * 旧版本还会把「基准目录取错」而并不存在的路径静默填进输入框，这类问题也由这条
+ * 提示暴露出来。
+ */
+async function warnMissingAssets(): Promise<void> {
+  try {
+    const missing = await api.missingAssets(buildParams());
+    if (missing.length === 0) return;
+    const detail = missing.map((m) => `${m.label}：${m.path}`).join("；");
+    store.status = `预设已载入，但有 ${missing.length} 个引用的文件不存在`;
+    appMessage.warning(`预设引用了 ${missing.length} 个不存在的文件 → ${detail}`, {
+      duration: 10000,
+    });
+  } catch {
+    // 校验失败不影响预设载入本身
   }
 }
 

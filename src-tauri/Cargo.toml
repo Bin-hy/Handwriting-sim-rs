@@ -26,5 +26,9 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "blo
 zip = { version = "9", default-features = false, features = ["deflate"] }
 handwrite-sim = { path = "../crates/core" }
 
+[dev-dependencies]
+# 资产根策略单测需要临时目录（与 crates/core 使用同一份依赖）
+tempfile = "3"
+
 
 

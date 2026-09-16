@@ -9,6 +9,7 @@ import type {
   DocxImportOutput,
   DocumentImportResult,
   DownloadProgressPayload,
+  MissingAsset,
   PngPage,
   PresetItem,
   SystemFontItem,
@@ -34,6 +35,9 @@ export const api = {
   loadPreset: (path: string) => invoke<UiParams>("load_preset", { path }),
   savePreset: (params: UiParams, path: string) =>
     invoke<void>("save_preset", { params, path }),
+  /** 参数引用的字体/背景中不存在的部分（载入预设后提示用） */
+  missingAssets: (params: UiParams) =>
+    invoke<MissingAsset[]>("missing_assets", { params }),
   defaultPresetDir: () => invoke<string>("default_preset_dir"),
   pathExists: (path: string) => invoke<boolean>("path_exists", { path }),
   /** 只读图片文件头，返回 [宽, 高]；失败为 null（框选坐标换算用） */
