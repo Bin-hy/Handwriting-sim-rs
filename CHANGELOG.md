@@ -10,6 +10,28 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **修复在构建输出目录内直接运行时，预设的字体/背景被解析到不存在的 `target/<profile>/` 下**：
+  - 根因：资产根目录存在两套不一致的实现——`crates/core` 的 `presets::assets_root()` 无条件取 exe 所在目录，
+    而 `src-tauri` 在 exe 旁没有 `presets/` 时回退仓库根。`tauri.conf.json` 的 `resources` 引用的是
+    `src-tauri/` 之外的目录，Tauri 会把它们放在构建产物目录的 `_up_/` 下，于是 `pnpm tauri dev` /
+    `pnpm tauri build --no-bundle` 的产物目录里两侧规则给出不同的根：预设列表能列出，字体/背景却指向并不存在的目录。
+  - 修复：策略收敛到 `src-tauri/src/assets.rs` 一处（候选顺序：环境变量 → exe 旁 → 开发构建的仓库根 → `_up_/` → exe 目录兜底），
+    core 的 `presets::{load, save, to_portable_path, from_portable_path}` 改为接收显式根目录、不再自行推断；
+    发布构建不再把构建机路径当作运行期基准。
+- **载入预设后提示缺失的字体/背景**：新增 `missing_assets` 命令与前端提示，不再把不存在的路径静默填进输入框、
+  直到渲染失败才发现（字体属用户自备、背景也可能被移动）。
+- **修复保存预设的默认路径在 macOS/Linux 上带反斜杠**：`joinPath` 硬编码 `\\`，会生成名为 `presets\preset.json` 的文件。
+- **修复 Windows 盘符/UNC 绝对路径在 Linux/macOS 上被当作相对路径**：此前会被拼到资产根下，
+  变成必然不存在的 `<root>/C:\Windows\Fonts\msyh.ttc`。
+
+### Added
+
+- `handwrite-sim --check-assets`：无界面自检，打印资源根目录与各预设引用的字体/背景是否存在，缺失时以非零码退出。
+- 测试补充：资产根候选顺序单测（含 `_up_` 布局回归）、`crates/core/tests/preset_assets_layout.rs`
+  （随包预设引用的背景必须存在、字体必须是相对路径）。
+
 ## [0.4.2] - 2026-09-04
 
 ### Fixed

@@ -141,6 +141,14 @@ export interface PresetItem {
   path: string;
 }
 
+/** 预设/参数引用但不存在的文件（字体或背景） */
+export interface MissingAsset {
+  /** 用途说明，如「主字体」「角色「红笔」字体」 */
+  label: string;
+  /** 解析后的绝对路径 */
+  path: string;
+}
+
 export interface UpdateInfo {
   version: string;
   tagName: string;

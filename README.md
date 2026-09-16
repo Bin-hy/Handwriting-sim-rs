@@ -70,6 +70,21 @@ pnpm tauri build --no-bundle
 `presets/`、`backgrounds/`、`fonts/` 即为资源根目录，整个文件夹可随意拷贝移动。
 Windows 本地一键打包：`pwsh scripts/package-win.ps1`。
 
+资源根目录按以下顺序确定（首个含 `presets/` 的目录胜出）：
+
+1. 环境变量 `HANDWRITE_SIM_ASSETS_ROOT`（显式指定，便于自定义布局）
+2. exe 旁 —— 便携包布局
+3. 开发构建下的仓库根（`pnpm tauri dev` 直接读工作区，便于实时改预设）
+4. exe 旁的 `_up_/` —— Tauri 对 `src-tauri/` 之外 `resources` 的落盘位置
+   （`pnpm tauri build --no-bundle` 的产物目录即此形态）
+5. 兜底 exe 目录（此时预设列表为空）
+
+自检当前解析结果与各预设引用的字体/背景是否存在：
+
+```bash
+handwrite-sim --check-assets   # 缺失时以非零码退出，可直接用于排查或 CI
+```
+
 ## 功能特性
 
 - **富文本输入**：多段文本、空行，所见即所得；回车分段、段首退格合并，自动滚入视野
@@ -204,7 +219,7 @@ JSON v2，**与 Python 版完全互通**（只保存排版参数，不含文本�
 }
 ```
 
-- 资产根目录（exe 所在目录）内的路径存为相对路径，载入时解析回绝对路径
+- 资产根目录（见上文「资源根目录」的候选顺序）内的路径存为相对路径，载入时按同一个根解析回绝对路径
 - `miswrite_*` 字段为 Rust 版新增，Python 版旧预设缺少时按默认值（0 错字率）载入
 - `roles` 字段（笔迹角色：各角色的字体、墨色、字号与扰动覆盖）为 Rust 版新增，
   随预设一并保存 / 载入；旧预设缺失时按空角色表载入，非法条目自动跳过

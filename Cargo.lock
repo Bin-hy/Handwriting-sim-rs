@@ -1773,6 +1773,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tempfile",
  "zip 2.4.2",
 ]
 
