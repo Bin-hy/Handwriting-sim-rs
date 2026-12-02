@@ -11,4 +11,5 @@ pub mod layout;
 pub mod models;
 pub mod perturb;
 pub mod presets;
+pub mod resource;
 pub mod shapes;
