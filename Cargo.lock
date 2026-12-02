@@ -1787,6 +1787,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "handwrite-server"
+version = "0.1.0"
+
+[[package]]
+name = "handwrite-shared"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "handwrite-sim"
 version = "0.6.1"
 dependencies = [
@@ -1821,6 +1833,10 @@ dependencies = [
  "tempfile",
  "zip",
 ]
+
+[[package]]
+name = "handwrite-wasm"
+version = "0.1.0"
 
 [[package]]
 name = "hashbrown"
@@ -6415,6 +6431,10 @@ dependencies = [
  "once_cell",
  "pkg-config",
 ]
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
 
 [[package]]
 name = "y4m"

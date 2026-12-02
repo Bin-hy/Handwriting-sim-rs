@@ -1,0 +1,12 @@
+[package]
+name = "handwrite-server"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "手写模拟器 Web 渲染服务"
+
+[[bin]]
+name = "handwrite-server"
+path = "src/main.rs"
+
+[dependencies]

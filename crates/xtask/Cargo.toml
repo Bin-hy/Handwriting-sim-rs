@@ -1,0 +1,12 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Web 资产清单、缩略图与 TS 类型生成"
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]

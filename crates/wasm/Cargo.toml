@@ -1,0 +1,11 @@
+[package]
+name = "handwrite-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "手写模拟器 WASM 渲染外壳"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
