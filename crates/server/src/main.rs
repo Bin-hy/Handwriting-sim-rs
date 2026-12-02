@@ -1,8 +1,14 @@
 mod config;
+mod error;
+mod middleware;
 mod routes;
 mod services;
 
-use axum::{routing::get, Router};
+use axum::{
+    middleware as axum_middleware,
+    routing::{get, post},
+    Router,
+};
 use config::Config;
 use services::db::Db;
 use services::storage::Storage;
@@ -31,7 +37,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = Router::new()
         .route("/healthz", get(routes::health::health))
+        .route("/api/session", post(routes::session::session))
         .with_state(state)
+        .layer(axum_middleware::from_fn(middleware::context::context))
         .layer(TraceLayer::new_for_http());
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
