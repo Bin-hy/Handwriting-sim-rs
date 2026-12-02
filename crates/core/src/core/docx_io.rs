@@ -105,11 +105,17 @@ struct StyleDef {
     sz_half_pt: Option<u32>,
 }
 
-/// 从 docx 读取段落（忽略空段），对齐/首行缩进还原，并提取 Run 级富文本样式与标签。
+/// 从 docx 文件读取段落（忽略空段），对齐/首行缩进还原，并提取 Run 级富文本样式与标签。
 pub fn load_paragraphs(path: &Path, font_size: f32) -> Result<Vec<Paragraph>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("读取 docx {path:?} 失败：{e}"))?;
+    load_paragraphs_from_bytes(&bytes, font_size)
+        .map_err(|e| format!("解析 docx {path:?} 失败：{e}"))
+}
+
+/// 从内存字节读取 docx 段落；浏览器本地解析走此入口。
+pub fn load_paragraphs_from_bytes(bytes: &[u8], font_size: f32) -> Result<Vec<Paragraph>, String> {
     let mut archive =
-        ZipArchive::new(Cursor::new(bytes.as_slice())).map_err(|e| format!("解压 docx {path:?} 失败：{e}"))?;
+        ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("解压 docx 失败：{e}"))?;
 
     let document_xml = read_entry(&mut archive, "word/document.xml")?;
     let styles_xml = read_entry_optional(&mut archive, "word/styles.xml");
@@ -1721,5 +1727,20 @@ mod tests {
         assert_eq!(table.grid_cols, 3, "自闭合 gridCol 应计入 tblGrid 列数（首行回退只会得 1）");
         assert_eq!(table.rows[0].cells.len(), 1);
         assert_eq!(table.rows[0].cells[0].grid_span, 1);
+    }
+
+    #[test]
+    fn load_paragraphs_from_bytes_matches_file() {
+        let bytes = build_docx(&[
+            ("标题", "center", None),
+            ("正文首行缩进", "both", Some(2)),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.docx");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let from_file = load_paragraphs(&path, 36.0).unwrap();
+        let from_bytes = load_paragraphs_from_bytes(&bytes, 36.0).unwrap();
+        assert_eq!(from_file, from_bytes);
     }
 }
