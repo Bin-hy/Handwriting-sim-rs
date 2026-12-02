@@ -46,3 +46,6 @@ Thumbs.db
 /web-assets/
 /data/
 /handwrite.db
+
+# Web build output
+/dist-web/
