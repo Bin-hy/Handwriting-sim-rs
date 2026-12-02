@@ -1263,6 +1263,7 @@ pub fn render_all_pages_preview(
 }
 
 /// PDF 保存选项：不限制图片尺寸，Flate 无损压缩。
+#[cfg(feature = "pdf-export")]
 fn pdf_save_options() -> printpdf::PdfSaveOptions {
     let image_opt = printpdf::ImageOptimizationOptions {
         max_image_size: None,
@@ -1277,6 +1278,7 @@ fn pdf_save_options() -> printpdf::PdfSaveOptions {
 }
 
 /// 按页面计划逐页渲染并组装 PDF；每页图像嵌入后立即释放。
+#[cfg(feature = "pdf-export")]
 fn pdf_bytes_from_plans(
     provider: &dyn ResourceProvider,
     plans: &[PagePlan],
@@ -1327,6 +1329,7 @@ fn pdf_bytes_from_plans(
 }
 
 /// 便捷入口：生成 300 DPI PDF 字节（服务端直接写对象存储）。
+#[cfg(feature = "pdf-export")]
 pub fn export_pdf_bytes_with(
     provider: &dyn ResourceProvider,
     params: &HandwritingParams,
@@ -1356,6 +1359,7 @@ pub fn export_png_pages_with(
 }
 
 /// 便捷入口：导出 PDF（位图层方案，300 DPI）。
+#[cfg(feature = "pdf-export")]
 pub fn export_pdf(
     params: &HandwritingParams,
     out_path: &Path,

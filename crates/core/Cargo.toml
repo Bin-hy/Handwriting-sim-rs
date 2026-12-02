@@ -12,9 +12,10 @@ repository = "https://github.com/bamboostrip/handwrite-sim"
 # 桌面 / 服务端默认启用原生能力；WASM 构建使用 --no-default-features --features wasm。
 [features]
 default = ["native"]
-native = ["pdfium", "parallel"]
+native = ["pdfium", "parallel", "pdf-export"]
 pdfium = ["dep:pdfium-render"]
 parallel = ["fast_image_resize/rayon"]
+pdf-export = ["dep:printpdf", "dep:lopdf"]
 wasm = []
 
 # ---------------------------------------------------------------------------
@@ -26,7 +27,7 @@ wasm = []
 # ---------------------------------------------------------------------------
 [dependencies]
 ab_glyph = "0.2"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 rand = "0.10"
 rand_distr = "0.6"
 serde = { version = "1", features = ["derive"] }
@@ -34,11 +35,11 @@ serde_json = "1"
 thiserror = "2"
 # docx 导入：手写解析（zip + quick-xml），完整对齐 Python 版 docx_io.py 语义，
 # 避免第三方 docx 库读取 API 限制
-zip = "9"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 quick-xml = "0.42"
 # PDF 导出：位图层方案（MIT；禁用默认 html feature 避开 azul 依赖树）
-printpdf = { version = "0.12", default-features = false, features = ["images"] }
-lopdf = "0.46"
+printpdf = { version = "0.12", default-features = false, features = ["images"], optional = true }
+lopdf = { version = "0.46", optional = true }
 # 预览降采样：SIMD 加速重采样（image::imageops::resize 对千万像素级输入极慢，
 # 32MP 背景 Lanczos3 实测 80s；本库同滤镜毫秒级）。rayon 开启多线程。
 fast_image_resize = { version = "6" }
