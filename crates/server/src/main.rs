@@ -5,11 +5,13 @@ mod services;
 use axum::{routing::get, Router};
 use config::Config;
 use services::db::Db;
+use services::storage::Storage;
 use tower_http::trace::TraceLayer;
 
 #[derive(Clone)]
 struct AppState {
     db: Db,
+    storage: Storage,
 }
 
 #[tokio::main]
@@ -23,8 +25,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cfg = Config::from_env()?;
     let db = Db::init(&cfg.database_url).await?;
-    tracing::info!(database = %cfg.database_url, "数据库已就绪");
-    let state = AppState { db };
+    let storage = Storage::init_fs(std::path::Path::new(&cfg.storage_dir))?;
+    tracing::info!(database = %cfg.database_url, storage = %cfg.storage_dir, "存储已就绪");
+    let state = AppState { db, storage };
 
     let app = Router::new()
         .route("/healthz", get(routes::health::health))

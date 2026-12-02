@@ -5,6 +5,7 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub database_url: String,
+    pub storage_dir: String,
 }
 
 impl Config {
@@ -16,10 +17,13 @@ impl Config {
             .map_err(|e| format!("HANDWRITE_PORT 非法：{e}"))?;
         let database_url = env::var("HANDWRITE_DATABASE_URL")
             .unwrap_or_else(|_| "sqlite://handwrite.db?mode=rwc".into());
+        let storage_dir = env::var("HANDWRITE_STORAGE_DIR")
+            .unwrap_or_else(|_| "data/storage".into());
         Ok(Self {
             host,
             port,
             database_url,
+            storage_dir,
         })
     }
 }
