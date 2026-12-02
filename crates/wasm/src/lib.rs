@@ -3,16 +3,23 @@
 //! 浏览器把字体/背景字节放进 [`MemoryProvider`]，再用 `UiParams` JSON 请求预览。
 //! 这里只做预览；PDF/PNG 打包与 PDF 导入在服务端完成。
 
+use handwrite_sim::core::autofit::{
+    self, AutoFitOptions, AutoFitOutput, AutoFitRequest, FontProfile, PaperProfile,
+};
 use handwrite_sim::core::{docx_io, engine};
 use handwrite_sim::core::plan::PagePlan;
-use handwrite_sim::core::resource::MemoryProvider;
+use handwrite_sim::core::resource::{MemoryProvider, ResourceProvider};
 use handwrite_shared::params::{DocxImportOutput, UiParagraph, UiParams};
 use js_sys::{Array, Object, Reflect, Uint8Array};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
 pub struct Renderer {
     provider: MemoryProvider,
+    font_profiles: RefCell<HashMap<String, FontProfile>>,
+    paper_profiles: RefCell<HashMap<String, PaperProfile>>,
 }
 
 #[wasm_bindgen]
@@ -22,16 +29,70 @@ impl Renderer {
         console_error_panic_hook::set_once();
         Self {
             provider: MemoryProvider::new(),
+            font_profiles: RefCell::new(HashMap::new()),
+            paper_profiles: RefCell::new(HashMap::new()),
         }
     }
 
     /// 注册资源字节：字体用 `asset://font/<id>`，背景用 `asset://image/<id>`。
     pub fn put_asset(&mut self, uri: &str, bytes: &[u8]) {
         self.provider.insert(uri, bytes.to_vec());
+        self.font_profiles.borrow_mut().clear();
+        self.paper_profiles.borrow_mut().clear();
     }
 
     pub fn clear_assets(&mut self) {
         self.provider.clear();
+        self.font_profiles.borrow_mut().clear();
+        self.paper_profiles.borrow_mut().clear();
+    }
+
+    /// 标定字体与底稿并解算布局，返回 `AutoFitOutput` JSON。
+    /// `options_json`：`{ textHasMixedWidth, miswriteRate }`。
+    pub fn auto_fit(
+        &self,
+        font_uri: &str,
+        background_uri: &str,
+        options_json: &str,
+    ) -> Result<String, JsValue> {
+        let options: AutoFitOptions =
+            serde_json::from_str(options_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let font_bytes = self.provider.read(font_uri).map_err(js_err)?;
+        let background_bytes = self.provider.read(background_uri).map_err(js_err)?;
+
+        let font = {
+            let mut cache = self.font_profiles.borrow_mut();
+            if let Some(profile) = cache.get(font_uri) {
+                profile.clone()
+            } else {
+                let profile = autofit::calibrate_font_bytes(font_bytes)
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                cache.insert(font_uri.to_string(), profile.clone());
+                profile
+            }
+        };
+        let paper = {
+            let mut cache = self.paper_profiles.borrow_mut();
+            if let Some(profile) = cache.get(background_uri) {
+                profile.clone()
+            } else {
+                let profile = autofit::paper::detect_paper_bytes(&background_bytes)
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                cache.insert(background_uri.to_string(), profile.clone());
+                profile
+            }
+        };
+        let solution = autofit::solver::solve_layout(&AutoFitRequest {
+            font: &font,
+            paper: &paper,
+            options,
+        });
+        let out = AutoFitOutput {
+            font,
+            paper,
+            solution,
+        };
+        serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// 页面总数（用于分页控件）。

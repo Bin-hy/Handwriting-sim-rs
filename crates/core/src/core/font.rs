@@ -58,6 +58,11 @@ impl FontFace {
         Ok(Self { font, size, glyph_cache: Mutex::new(HashMap::new()) })
     }
 
+    /// 字体是否包含该字符（.notdef 视为缺失）。
+    pub fn has_glyph(&self, ch: char) -> bool {
+        self.font.glyph_id(ch).0 != 0
+    }
+
     /// 字体颜色（用于日志/调试）。
     pub fn size(&self) -> f32 {
         self.size
