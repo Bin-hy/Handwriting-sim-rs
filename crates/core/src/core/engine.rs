@@ -16,6 +16,7 @@ use crate::core::font::FontFace;
 use crate::core::layout;
 use crate::core::models::{Align, HandwritingParams, ParamsError, Paragraph, TextRegion};
 use crate::core::perturb;
+use crate::core::resource::{FsProvider, ResourceProvider};
 use crate::core::shapes;
 
 /// 引擎错误。
@@ -212,17 +213,28 @@ pub trait Engine {
 /// 默认引擎：纯 Rust 实现，seed 驱动，预览与导出同 seed 时逐像素一致。
 pub struct DefaultEngine {
     seed: u64,
+    provider: Arc<dyn ResourceProvider>,
 }
 
 impl DefaultEngine {
     pub fn new(seed: u64) -> Self {
-        Self { seed }
+        Self::with_provider(seed, Arc::new(FsProvider))
+    }
+
+    pub fn with_provider(seed: u64, provider: Arc<dyn ResourceProvider>) -> Self {
+        Self { seed, provider }
     }
 }
 
 impl DefaultEngine {
-    fn load_background(path: &str) -> Result<RgbImage, EngineError> {
-        image::open(path)
+    fn load_background(
+        provider: &dyn ResourceProvider,
+        path: &str,
+    ) -> Result<RgbImage, EngineError> {
+        let bytes = provider
+            .read(path)
+            .map_err(|e| EngineError::Background(format!("{path}: {e}")))?;
+        image::load_from_memory(&bytes)
             .map_err(|e| EngineError::Background(format!("{path}: {e}")))
             .map(|img| img.to_rgb8())
     }
@@ -233,6 +245,7 @@ impl DefaultEngine {
     /// 降采样 79s → ~2s；`image::imageops::resize` 对千万像素级输入极慢（单线程朴素实现）。
     /// 结果按路径+修改时间缓存：首次预览后，后续预览（换 seed）直接复用缩略图。
     fn load_background_for_preview(
+        provider: &dyn ResourceProvider,
         params: &HandwritingParams,
     ) -> Result<(RgbImage, HandwritingParams), EngineError> {
         let t0 = std::time::Instant::now();
@@ -254,7 +267,7 @@ impl DefaultEngine {
             return Ok((thumb.clone(), scaled));
         }
 
-        let bg = Self::load_background(&params.background_path)?;
+        let bg = Self::load_background(provider, &params.background_path)?;
         let src_w = bg.width();
         let scaled = scaled_params_for(params, src_w);
         let thumb = if bg.width() <= PREVIEW_MAX_WIDTH {
@@ -555,6 +568,7 @@ impl DefaultEngine {
 
     /// 预加载参数中涉及的所有字体文件。
     fn preload_fonts(
+        provider: &dyn ResourceProvider,
         params: &HandwritingParams,
     ) -> Result<std::collections::HashMap<String, Arc<FontFace>>, EngineError> {
         let mut map = std::collections::HashMap::new();
@@ -620,7 +634,7 @@ impl DefaultEngine {
         }
         for (path, size) in to_load {
             if let std::collections::hash_map::Entry::Vacant(e) = map.entry(path) {
-                let font = FontFace::load(Path::new(e.key()), size).map_err(EngineError::Font)?;
+                let font = FontFace::load_with(provider, e.key(), size).map_err(EngineError::Font)?;
                 e.insert(Arc::new(font));
             }
         }
@@ -708,6 +722,7 @@ struct RegionEntry {
 /// `first_background` 为第 1 页背景（决定画布尺寸），`page_background(index)`
 /// 返回第 index 页已缩放到统一尺寸的背景。
 fn generate_pages_with(
+    provider: &dyn ResourceProvider,
     params: &HandwritingParams,
     font: Option<&FontFace>,
     seed: u64,
@@ -720,7 +735,7 @@ fn generate_pages_with(
     // 纯图形/纯背景文档不需要字体：此时不要预加载（否则一个失效的 font_path
     // 会让「只画符号」的文档报 Font 错误，与「图形不依赖字体」的设计矛盾）。
     let font_map = if has_renderable_content(params) {
-        DefaultEngine::preload_fonts(params)?
+        DefaultEngine::preload_fonts(provider, params)?
     } else {
         std::collections::HashMap::new()
     };
@@ -752,7 +767,7 @@ fn generate_pages_with(
             cached.clone()
         } else {
             Arc::new(
-                FontFace::load(Path::new(&rp.font_path), rp.font_size)
+                FontFace::load_with(provider, &rp.font_path, rp.font_size)
                     .map_err(EngineError::Font)?,
             )
         };
@@ -934,7 +949,7 @@ fn generate_pages_with(
 impl Engine for DefaultEngine {
     fn render_preview(&self, params: &HandwritingParams) -> Result<RgbaImage, EngineError> {
         params.validate_with(false)?;
-        let pages = preview_pages_impl(self.seed, params)?;
+        let pages = preview_pages_impl(self.provider.as_ref(), self.seed, params)?;
         pages
             .into_iter()
             .next()
@@ -945,8 +960,8 @@ impl Engine for DefaultEngine {
         let t0 = std::time::Instant::now();
         params.validate_with(false)?;
         let has_content = has_renderable_content(params);
-        let font = load_font_if_needed(params, has_content)?;
-        let background = Self::load_background(&params.background_path)?;
+        let font = load_font_if_needed(self.provider.as_ref(), params, has_content)?;
+        let background = Self::load_background(self.provider.as_ref(), &params.background_path)?;
         dbg_log(
             &format!("字体+背景加载完成（背景 {}x{}）", background.width(), background.height()),
             t0.elapsed().as_millis(),
@@ -959,10 +974,17 @@ impl Engine for DefaultEngine {
                 return Ok(bg_for_closure.clone());
             }
             let path = Self::background_page_path(params, index);
-            let img = Self::load_background(&path)?;
+            let img = Self::load_background(self.provider.as_ref(), &path)?;
             Ok(Self::resize_to_size(img, first_w, first_h))
         };
-        let pages = generate_pages_with(params, font.as_ref(), self.seed, background, &page_background)?;
+        let pages = generate_pages_with(
+            self.provider.as_ref(),
+            params,
+            font.as_ref(),
+            self.seed,
+            background,
+            &page_background,
+        )?;
         dbg_log(&format!("全部 {} 页渲染完成", pages.len()), t0.elapsed().as_millis());
         Ok(pages)
     }
@@ -1025,19 +1047,24 @@ fn has_renderable_content(params: &HandwritingParams) -> bool {
 
 /// 有内容时加载主字体；纯背景预览允许 font_path 为空（一个字都不画）。
 fn load_font_if_needed(
+    provider: &dyn ResourceProvider,
     params: &HandwritingParams,
     has_content: bool,
 ) -> Result<Option<FontFace>, EngineError> {
     if !has_content {
         return Ok(None);
     }
-    FontFace::load(Path::new(&params.font_path), params.font_size)
+    FontFace::load_with(provider, &params.font_path, params.font_size)
         .map(Some)
         .map_err(EngineError::Font)
 }
 
 /// 预览全页实现：降采样背景 + 等比缩放参数后走统一生成器。
-fn preview_pages_impl(seed: u64, params: &HandwritingParams) -> Result<Vec<RgbaImage>, EngineError> {
+fn preview_pages_impl(
+    provider: &dyn ResourceProvider,
+    seed: u64,
+    params: &HandwritingParams,
+) -> Result<Vec<RgbaImage>, EngineError> {
     let t0 = std::time::Instant::now();
     params.validate_with(false)?;
     dbg_log(
@@ -1049,9 +1076,9 @@ fn preview_pages_impl(seed: u64, params: &HandwritingParams) -> Result<Vec<RgbaI
         ),
         t0.elapsed().as_millis(),
     );
-    let font = load_font_if_needed(params, has_renderable_content(params))?;
+    let font = load_font_if_needed(provider, params, has_renderable_content(params))?;
     dbg_log("字体加载完成", t0.elapsed().as_millis());
-    let (background, scaled) = DefaultEngine::load_background_for_preview(params)?;
+    let (background, scaled) = DefaultEngine::load_background_for_preview(provider, params)?;
     let (width, height) = (background.width() as usize, background.height() as usize);
     dbg_log(&format!("画布 {width}x{height}，开始排版"), t0.elapsed().as_millis());
     let first_w = background.width();
@@ -1063,10 +1090,17 @@ fn preview_pages_impl(seed: u64, params: &HandwritingParams) -> Result<Vec<RgbaI
         }
         // 预览路径的后续文档页：加载原图后缩放到首页缩略图尺寸
         let path = DefaultEngine::background_page_path(params, index);
-        let img = DefaultEngine::load_background(&path)?;
+        let img = DefaultEngine::load_background(provider, &path)?;
         Ok(DefaultEngine::resize_to_size(img, first_w, first_h))
     };
-    let pages = generate_pages_with(&scaled, font.as_ref(), seed, background, &page_background)?;
+    let pages = generate_pages_with(
+        provider,
+        &scaled,
+        font.as_ref(),
+        seed,
+        background,
+        &page_background,
+    )?;
     dbg_log(&format!("预览渲染完成（共 {} 页）", pages.len()), t0.elapsed().as_millis());
     Ok(pages)
 }
@@ -1096,7 +1130,7 @@ pub fn render_all_pages_preview(
     params: &HandwritingParams,
     seed: u64,
 ) -> Result<Vec<RgbaImage>, EngineError> {
-    preview_pages_impl(seed, params)
+    preview_pages_impl(&FsProvider, seed, params)
 }
 
 /// 便捷入口：导出 PDF（位图层方案，300 DPI）。

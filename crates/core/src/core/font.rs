@@ -11,6 +11,8 @@ use std::sync::Mutex;
 
 use ab_glyph::{point, Font, FontArc, Glyph, Outline, OutlinedGlyph, PxScale, PxScaleFactor, ScaleFont};
 
+use crate::core::resource::{FsProvider, ResourceProvider};
+
 /// 字形轮廓缓存：同 (char, size) 在跨页/重复字符中反复出现，
 /// 避免每次从字体表转换曲线（对齐 Python 版 PIL FreeType 的内部字形缓存）。
 /// 条目超限时整体清空（与背景缓存同策略），限制内存占用。
@@ -33,11 +35,26 @@ pub struct FontFace {
 }
 
 impl FontFace {
-    /// 从文件加载字体。
+    /// 从文件加载字体（桌面/服务端便捷入口）。
     pub fn load(path: &Path, size: f32) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("读取字体 {path:?} 失败：{e}"))?;
-        let font =
-            FontArc::try_from_vec(bytes).map_err(|e| format!("解析字体 {path:?} 失败：{e}"))?;
+        Self::load_with(&FsProvider, &path.to_string_lossy(), size)
+    }
+
+    /// 通过资源提供者加载字体；WASM 端传入内存 URI。
+    pub fn load_with(
+        provider: &dyn ResourceProvider,
+        uri: &str,
+        size: f32,
+    ) -> Result<Self, String> {
+        let bytes = provider
+            .read(uri)
+            .map_err(|e| format!("读取字体 {uri} 失败：{e}"))?;
+        Self::from_bytes(bytes, size).map_err(|e| format!("解析字体 {uri} 失败：{e}"))
+    }
+
+    /// 从内存字节加载字体。
+    pub fn from_bytes(bytes: Vec<u8>, size: f32) -> Result<Self, String> {
+        let font = FontArc::try_from_vec(bytes).map_err(|e| e.to_string())?;
         Ok(Self { font, size, glyph_cache: Mutex::new(HashMap::new()) })
     }
 
