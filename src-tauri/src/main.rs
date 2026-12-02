@@ -10,16 +10,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
-mod params;
 mod system_fonts;
 mod updater;
+use handwrite_shared::params::{self, UiParams};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use handwrite_sim::core::{doc_render, docx_io, engine, models, presets};
-use params::UiParams;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
