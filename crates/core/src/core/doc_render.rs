@@ -11,8 +11,11 @@
 //!   2. 文本占位符标签检测（`{{...}}` 与 `【...】`）
 //!   3. 自动擦除原图上的高亮色块与占位文字为纯白底色，返回提取的 TextRegion 列表。
 
+#[cfg(feature = "pdfium")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "pdfium")]
 use std::process::Command;
+#[cfg(feature = "pdfium")]
 use std::time::{Duration, Instant};
 
 use crate::core::docx_io::BodyElement;
@@ -830,6 +833,7 @@ pub fn strip_tag_syntax(text: &str) -> String {
 }
 
 /// 从 PDF 页面提取所有文字字符及其包围盒（像素坐标）与字号。
+#[cfg(feature = "pdfium")]
 pub fn extract_pdf_page_chars(
     page: &pdfium_render::prelude::PdfPage,
     dpi: u32,
@@ -1968,6 +1972,7 @@ pub(crate) fn process_tables_on_page(
 }
 
 /// 入口：PDF 直接渲染；DOCX 先转 PDF。返回逐页 PNG 路径与自动识别的 TextRegion 列表。
+#[cfg(feature = "pdfium")]
 pub fn document_to_page_images_with_regions(
     path: &Path,
     out_dir: &Path,
@@ -1978,6 +1983,7 @@ pub fn document_to_page_images_with_regions(
 
 /// 入口：PDF 直接渲染；DOCX 先转 PDF。
 /// 可选是否识别并擦除标记区域。若 `extract_regions` 为 false 则完整保留原文档所有颜色、文字与背景（纯底图）。
+#[cfg(feature = "pdfium")]
 pub fn document_to_page_images_opt(
     path: &Path,
     out_dir: &Path,
@@ -2001,6 +2007,7 @@ pub fn document_to_page_images_opt(
 }
 
 /// 入口：PDF 直接渲染；DOCX 先转 PDF。返回逐页 PNG 路径（页序即列表序，纯底图，不擦除高亮，不提取区域）。
+#[cfg(feature = "pdfium")]
 pub fn document_to_page_images(
     path: &Path,
     out_dir: &Path,
@@ -2010,6 +2017,7 @@ pub fn document_to_page_images(
 }
 
 /// 把 PDF 逐页栅格化为 PNG，并自动检测标记区域，返回 (文件路径列表, 识别出的 TextRegion 列表)。
+#[cfg(feature = "pdfium")]
 pub fn pdf_to_images_with_regions(
     pdf_path: &Path,
     out_dir: &Path,
@@ -2021,6 +2029,7 @@ pub fn pdf_to_images_with_regions(
 /// 把 PDF 逐页栅格化为 PNG。
 /// 若 `extract_regions` 为 true 则自动检测高亮色块与标签并擦除、提取 TextRegion 区域；
 /// 若为 false 则完整保留原始图像与背景，不擦除也不提取。
+#[cfg(feature = "pdfium")]
 pub fn pdf_to_images_opt(
     pdf_path: &Path,
     out_dir: &Path,
@@ -2032,6 +2041,7 @@ pub fn pdf_to_images_opt(
 
 /// 同 pdf_to_images_opt，但可传入 docx body 元素流以启用表格识别。
 /// 仅 core 内部使用（body 流类型 BodyElement 为 crate 私有）。
+#[cfg(feature = "pdfium")]
 pub(crate) fn pdf_to_images_opt_with_tables(
     pdf_path: &Path,
     out_dir: &Path,
@@ -2143,6 +2153,7 @@ pub(crate) fn pdf_to_images_opt_with_tables(
 
 /// 把 PDF 逐页栅格化为 PNG，返回按页序排列的文件路径列表（纯底图模式）。
 /// 对齐 Python 版 `pdf_to_images`（默认 200 DPI）。
+#[cfg(feature = "pdfium")]
 pub fn pdf_to_images(
     pdf_path: &Path,
     out_dir: &Path,
@@ -2152,6 +2163,7 @@ pub fn pdf_to_images(
 }
 
 /// 页文件名前缀：文档名（不含扩展名），清理非法字符避免跨平台问题。
+#[cfg(feature = "pdfium")]
 fn page_prefix(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -2168,6 +2180,7 @@ fn page_prefix(path: &Path) -> String {
 /// 清理同前缀的旧页文件，避免旧文档页数混入新导入结果。
 /// 精确匹配 `{prefix}_{页号}.png`：仅按前缀匹配会误删"报告2_0.png"这类
 /// 同名开头但属于其他文档的页文件。
+#[cfg(feature = "pdfium")]
 fn clear_stale_pages(out_dir: &Path, prefix: &str) {
     if let Ok(rd) = std::fs::read_dir(out_dir) {
         for entry in rd.filter_map(|e| e.ok()) {
@@ -2187,9 +2200,11 @@ fn clear_stale_pages(out_dir: &Path, prefix: &str) {
 }
 
 /// 嵌入在二进制中的各平台 pdfium 动态库（在编译期由 build.rs 注入）
+#[cfg(feature = "pdfium")]
 const EMBEDDED_PDFIUM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_pdfium.bin"));
 
 /// 获取运行时自解压的目标路径
+#[cfg(feature = "pdfium")]
 fn get_runtime_extracted_pdfium_path() -> Option<PathBuf> {
     let filename = if cfg!(target_os = "windows") {
         "pdfium.dll"
@@ -2215,6 +2230,7 @@ fn get_runtime_extracted_pdfium_path() -> Option<PathBuf> {
 /// 轻量句柄，本项目未自定义字体提供者，重建不会丢状态）。
 /// `open_pdfium` 每次导入 PDF 都会被调用，不做这个转换会在第二次导入时误报
 /// 「pdfium 加载失败」。
+#[cfg(feature = "pdfium")]
 fn pdfium_handle_from_bind(
     bound: Result<
         Box<dyn pdfium_render::prelude::PdfiumLibraryBindings>,
@@ -2234,6 +2250,7 @@ fn pdfium_handle_from_bind(
 /// 1. 优先使用 exe 目录或当前工作目录下的外部动态库（若用户手动放入）；
 /// 2. 尝试系统已安装的共享库；
 /// 3. 若均无，自动解压内置编译的 64 位 pdfium 动态库到系统临时目录并透明加载！
+#[cfg(feature = "pdfium")]
 fn open_pdfium(
 ) -> Result<pdfium_render::prelude::Pdfium, DocRenderError> {
     use pdfium_render::prelude::*;
@@ -2335,6 +2352,7 @@ fn open_pdfium(
 
 
 /// 把 DOCX 转成 PDF（Word COM 优先，LibreOffice 兜底）。对齐 Python 版 `docx_to_pdf`。
+#[cfg(feature = "pdfium")]
 pub fn docx_to_pdf(docx_path: &Path, out_dir: &Path) -> Result<PathBuf, DocRenderError> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| DocRenderError::Other(format!("创建缓存目录失败：{e}")))?;
@@ -2373,6 +2391,7 @@ pub fn docx_to_pdf(docx_path: &Path, out_dir: &Path) -> Result<PathBuf, DocRende
 }
 
 /// 查找 LibreOffice 可执行文件（PATH + Windows 常见安装目录）。
+#[cfg(feature = "pdfium")]
 fn find_soffice() -> Option<PathBuf> {
     if let Some(p) = which("soffice") {
         return Some(p);
@@ -2394,6 +2413,7 @@ fn find_soffice() -> Option<PathBuf> {
 }
 
 /// 极简 PATH 查找（避免引入 which crate）。
+#[cfg(feature = "pdfium")]
 fn which(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     let ext = cfg!(target_os = "windows").then_some(".exe");
@@ -2413,6 +2433,7 @@ fn which(name: &str) -> Option<PathBuf> {
 }
 
 /// 带超时的进程运行（返回是否成功退出）。Rust 标准库无内置超时，轮询实现。
+#[cfg(feature = "pdfium")]
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<bool, String> {
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let start = Instant::now();
@@ -2438,6 +2459,7 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<bool, String
 /// try/catch 捕获，退出码仍会被置 1，覆盖成功的转换。故收尾以 PDF 文件
 /// 是否存在显式决定退出码（调用方同样校验退出码 + 文件存在）。
 #[cfg(target_os = "windows")]
+#[cfg(feature = "pdfium")]
 fn word_com_script(docx_path: &Path, pdf_path: &Path) -> String {
     let src = docx_path.display().to_string().replace('\'', "''");
     let dst = pdf_path.display().to_string().replace('\'', "''");

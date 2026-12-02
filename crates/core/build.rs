@@ -24,6 +24,14 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
 
+    // WASM 构建不嵌入 pdfium；未启用 pdfium feature 时同样跳过。
+    if target_os == "wasm32" || env::var_os("CARGO_FEATURE_PDFIUM").is_none() {
+        if !out_path.exists() {
+            let _ = fs::write(&out_path, b"");
+        }
+        return;
+    }
+
     let mut found_source: Option<PathBuf> = None;
 
     let filename = match target_os.as_str() {

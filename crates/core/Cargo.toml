@@ -9,6 +9,14 @@ license = "MIT"
 authors = ["bamboostrip"]
 repository = "https://github.com/bamboostrip/handwrite-sim"
 
+# 桌面 / 服务端默认启用原生能力；WASM 构建使用 --no-default-features --features wasm。
+[features]
+default = ["native"]
+native = ["pdfium", "parallel"]
+pdfium = ["dep:pdfium-render"]
+parallel = ["fast_image_resize/rayon"]
+wasm = []
+
 # ---------------------------------------------------------------------------
 # 依赖说明
 # - ab_glyph: 字体光栅化（替代 Python 版 PIL FreeType 黑盒）
@@ -33,10 +41,10 @@ printpdf = { version = "0.12", default-features = false, features = ["images"] }
 lopdf = "0.46"
 # 预览降采样：SIMD 加速重采样（image::imageops::resize 对千万像素级输入极慢，
 # 32MP 背景 Lanczos3 实测 80s；本库同滤镜毫秒级）。rayon 开启多线程。
-fast_image_resize = { version = "6", features = ["rayon"] }
+fast_image_resize = { version = "6" }
 # PDF 底图栅格化（对应 Python 版 pypdfium2）：运行时需 pdfium 动态库
 # （exe 旁 pdfium.dll 或系统 PATH；缺失时导入 PDF 给出明确提示）。
-pdfium-render = "0.9"
+pdfium-render = { version = "0.9", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
