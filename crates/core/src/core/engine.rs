@@ -201,6 +201,21 @@ pub fn dbg_log(stage: &str, elapsed_ms: u128) {
     }
 }
 
+/// WASM 没有可靠的 `Instant::now` 实现：返回 `None`，不参与计时。
+#[cfg(target_arch = "wasm32")]
+fn timer_start() -> Option<std::time::Instant> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn timer_start() -> Option<std::time::Instant> {
+    Some(std::time::Instant::now())
+}
+
+fn elapsed_ms(t: Option<std::time::Instant>) -> u128 {
+    t.map(|t| t.elapsed().as_millis()).unwrap_or(0)
+}
+
 /// 渲染引擎接口。
 pub trait Engine {
     /// 渲染第一页（预览用）。
@@ -249,7 +264,7 @@ impl DefaultEngine {
         provider: &dyn ResourceProvider,
         params: &HandwritingParams,
     ) -> Result<(RgbImage, HandwritingParams), EngineError> {
-        let t0 = std::time::Instant::now();
+        let t0 = timer_start();
         let key = bg_cache_key(&params.background_path);
 
         // 缓存命中：直接复用缩略图，仅重算缩放参数（毫秒级）
@@ -263,7 +278,7 @@ impl DefaultEngine {
             let scaled = scaled_params_for(params, src_w);
             dbg_log(
                 &format!("背景命中缓存（原始宽 {src_w}px，缩略图 {}x{}）", thumb.width(), thumb.height()),
-                t0.elapsed().as_millis(),
+                elapsed_ms(t0),
             );
             return Ok((thumb.clone(), scaled));
         }
@@ -298,7 +313,7 @@ impl DefaultEngine {
         };
         dbg_log(
             &format!("背景加载+降采样（{}x{} → {}x{}）", src_w, thumb.height() * src_w / thumb.width().max(1), thumb.width(), thumb.height()),
-            t0.elapsed().as_millis(),
+            elapsed_ms(t0),
         );
         {
             let mut map = PREVIEW_BG_CACHE
@@ -1053,14 +1068,14 @@ impl Engine for DefaultEngine {
     }
 
     fn render_pages(&self, params: &HandwritingParams) -> Result<Vec<RgbaImage>, EngineError> {
-        let t0 = std::time::Instant::now();
+        let t0 = timer_start();
         params.validate_with(false)?;
         let has_content = has_renderable_content(params);
         let font = load_font_if_needed(self.provider.as_ref(), params, has_content)?;
         let background = Self::load_background(self.provider.as_ref(), &params.background_path)?;
         dbg_log(
             &format!("字体+背景加载完成（背景 {}x{}）", background.width(), background.height()),
-            t0.elapsed().as_millis(),
+            elapsed_ms(t0),
         );
         let first_w = background.width();
         let first_h = background.height();
@@ -1081,52 +1096,70 @@ impl Engine for DefaultEngine {
             background,
             &page_background,
         )?;
-        dbg_log(&format!("全部 {} 页渲染完成", pages.len()), t0.elapsed().as_millis());
+        dbg_log(&format!("全部 {} 页渲染完成", pages.len()), elapsed_ms(t0));
         Ok(pages)
     }
 
     fn save_all(&self, params: &HandwritingParams, out_dir: &Path) -> Result<Vec<PathBuf>, EngineError> {
         std::fs::create_dir_all(out_dir)?;
         let pages = self.render_pages(params)?;
-        // 按页并行编码 PNG（各页独立 buffer，保存顺序仍按 index 保证文件名稳定）
-        let mut files: Vec<Option<PathBuf>> = vec![None; pages.len()];
-        let out_dir = out_dir.to_path_buf();
-        let mut first_err: Option<EngineError> = None;
-        std::thread::scope(|s| {
-            let handles: Vec<_> = pages
-                .into_iter()
-                .enumerate()
-                .map(|(index, page)| {
-                    let out_dir = &out_dir;
-                    s.spawn(move || {
-                        let path = out_dir.join(format!("{index}.png"));
-                        page.save(&path)
-                            .map_err(|e| EngineError::Image(format!("保存 {path:?} 失败：{e}")))?;
-                        Ok::<PathBuf, EngineError>(path)
+
+        #[cfg(feature = "parallel")]
+        let files: Vec<PathBuf> = {
+            // 按页并行编码 PNG（各页独立 buffer，保存顺序仍按 index 保证文件名稳定）
+            let mut files: Vec<Option<PathBuf>> = vec![None; pages.len()];
+            let out_dir = out_dir.to_path_buf();
+            let mut first_err: Option<EngineError> = None;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = pages
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, page)| {
+                        let out_dir = &out_dir;
+                        s.spawn(move || {
+                            let path = out_dir.join(format!("{index}.png"));
+                            page.save(&path)
+                                .map_err(|e| EngineError::Image(format!("保存 {path:?} 失败：{e}")))?;
+                            Ok::<PathBuf, EngineError>(path)
+                        })
                     })
-                })
-                .collect();
-            for (index, handle) in handles.into_iter().enumerate() {
-                let result = match handle.join() {
-                    Ok(result) => result,
-                    Err(_) => {
-                        Err(EngineError::Image(format!("保存 {index}.png 失败：线程异常")))
-                    }
-                };
-                match result {
-                    Ok(path) => files[index] = Some(path),
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
+                    .collect();
+                for (index, handle) in handles.into_iter().enumerate() {
+                    let result = match handle.join() {
+                        Ok(result) => result,
+                        Err(_) => {
+                            Err(EngineError::Image(format!("保存 {index}.png 失败：线程异常")))
+                        }
+                    };
+                    match result {
+                        Ok(path) => files[index] = Some(path),
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
                         }
                     }
                 }
+            });
+            if let Some(e) = first_err {
+                return Err(e);
             }
-        });
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-        let files = files.into_iter().map(|p| p.unwrap()).collect::<Vec<_>>();
+            files.into_iter().map(|p| p.unwrap()).collect()
+        };
+
+        #[cfg(not(feature = "parallel"))]
+        let files: Vec<PathBuf> = {
+            // WASM / 单线程构建：逐页保存，避免依赖平台线程能力。
+            let mut files = Vec::with_capacity(pages.len());
+            for (index, page) in pages.iter().enumerate() {
+                let path = out_dir.join(format!("{index}.png"));
+                page.save(&path)
+                    .map_err(|e| EngineError::Image(format!("保存 {path:?} 失败：{e}")))?;
+                files.push(path);
+            }
+            files
+        };
+
         if files.is_empty() {
             return Err(EngineError::Image("未生成任何图片".into()));
         }
@@ -1161,7 +1194,7 @@ fn preview_pages_impl(
     seed: u64,
     params: &HandwritingParams,
 ) -> Result<Vec<RgbaImage>, EngineError> {
-    let t0 = std::time::Instant::now();
+    let t0 = timer_start();
     params.validate_with(false)?;
     dbg_log(
         &format!(
@@ -1170,13 +1203,13 @@ fn preview_pages_impl(
             params.paragraphs.len(),
             params.regions.len()
         ),
-        t0.elapsed().as_millis(),
+        elapsed_ms(t0),
     );
     let font = load_font_if_needed(provider, params, has_renderable_content(params))?;
-    dbg_log("字体加载完成", t0.elapsed().as_millis());
+    dbg_log("字体加载完成", elapsed_ms(t0));
     let (background, scaled) = DefaultEngine::load_background_for_preview(provider, params)?;
     let (width, height) = (background.width() as usize, background.height() as usize);
-    dbg_log(&format!("画布 {width}x{height}，开始排版"), t0.elapsed().as_millis());
+    dbg_log(&format!("画布 {width}x{height}，开始排版"), elapsed_ms(t0));
     let first_w = background.width();
     let first_h = background.height();
     let bg_for_closure = background.clone();
@@ -1197,7 +1230,7 @@ fn preview_pages_impl(
         background,
         &page_background,
     )?;
-    dbg_log(&format!("预览渲染完成（共 {} 页）", pages.len()), t0.elapsed().as_millis());
+    dbg_log(&format!("预览渲染完成（共 {} 页）", pages.len()), elapsed_ms(t0));
     Ok(pages)
 }
 
@@ -1229,19 +1262,29 @@ pub fn render_all_pages_preview(
     preview_pages_impl(&FsProvider, seed, params)
 }
 
-/// 便捷入口：导出 PDF（位图层方案，300 DPI）。
-///
-/// 复用 `render_pages` 全分辨率渲染，逐页嵌入位图；
-/// 页物理尺寸 = 像素 @ 300 DPI（A4 扫描背景 2480×3508 → 恰好 A4 页）。
-pub fn export_pdf(
-    params: &HandwritingParams,
-    out_path: &Path,
-    seed: u64,
-) -> Result<(), EngineError> {
-    let pages = DefaultEngine::new(seed).render_pages(params)?;
+/// PDF 保存选项：不限制图片尺寸，Flate 无损压缩。
+fn pdf_save_options() -> printpdf::PdfSaveOptions {
+    let image_opt = printpdf::ImageOptimizationOptions {
+        max_image_size: None,
+        auto_optimize: Some(false),
+        format: Some(printpdf::ImageCompression::Flate),
+        ..Default::default()
+    };
+    printpdf::PdfSaveOptions {
+        image_optimization: Some(image_opt),
+        ..Default::default()
+    }
+}
+
+/// 按页面计划逐页渲染并组装 PDF；每页图像嵌入后立即释放。
+fn pdf_bytes_from_plans(
+    provider: &dyn ResourceProvider,
+    plans: &[PagePlan],
+) -> Result<Vec<u8>, EngineError> {
     let mut doc = printpdf::PdfDocument::new("handwrite-sim");
-    let mut pdf_pages = Vec::with_capacity(pages.len());
-    for page in pages {
+    let mut pdf_pages = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let page = render_planned_page_with_provider(provider, plan)?;
         let (w, h) = page.dimensions();
         let raw = printpdf::RawImage::from_dynamic_image(image::DynamicImage::ImageRgba8(page))
             .map_err(EngineError::Pdf)?;
@@ -1260,28 +1303,13 @@ pub fn export_pdf(
         ));
     }
     doc.with_pages(pdf_pages);
+
     let mut warnings = Vec::new();
+    let bytes = doc.save(&pdf_save_options(), &mut warnings);
 
-    // 配置 PDF 保存选项：
-    // 1. 禁用图片最大尺寸限制（默认 2MB），防止大图被 printpdf 内部的最近邻算法强行降采样导致画质严重受损（产生大量锯齿）
-    // 2. 强制使用 Flate 无损压缩，既保证画质 100% 不受损，又能有效压缩 PDF 体积
-    let image_opt = printpdf::ImageOptimizationOptions {
-        max_image_size: None,
-        auto_optimize: Some(false),
-        format: Some(printpdf::ImageCompression::Flate),
-        ..Default::default()
-    };
-    let save_options = printpdf::PdfSaveOptions {
-        image_optimization: Some(image_opt),
-        ..Default::default()
-    };
-
-    let bytes = doc.save(&save_options, &mut warnings);
-
-    // 启用 PDF 图像插值滤波（抗锯齿），防止 PDF 阅读器中出现严重的像素锯齿
+    // 启用 PDF 图像插值滤波（抗锯齿），防止阅读器中出现像素锯齿。
     let mut lopdf_doc = lopdf::Document::load_mem(&bytes)
         .map_err(|e| EngineError::Pdf(format!("解析 PDF 字节失败：{e}")))?;
-
     for object in lopdf_doc.objects.values_mut() {
         if let lopdf::Object::Stream(ref mut stream) = object {
             if let Ok(subtype) = stream.dict.get(b"Subtype") {
@@ -1291,11 +1319,50 @@ pub fn export_pdf(
             }
         }
     }
+    let mut out = Vec::new();
+    lopdf_doc
+        .save_to(&mut out)
+        .map_err(|e| EngineError::Pdf(format!("写入 PDF 字节失败：{e}")))?;
+    Ok(out)
+}
 
-    lopdf_doc.save(out_path)
-        .map_err(|e| EngineError::Pdf(format!("写入 PDF 文件失败：{e}")))?;
+/// 便捷入口：生成 300 DPI PDF 字节（服务端直接写对象存储）。
+pub fn export_pdf_bytes_with(
+    provider: &dyn ResourceProvider,
+    params: &HandwritingParams,
+    seed: u64,
+) -> Result<Vec<u8>, EngineError> {
+    let plans = plan_pages(provider, params, seed)?;
+    pdf_bytes_from_plans(provider, &plans)
+}
 
-    Ok(())
+/// 便捷入口：逐页生成 PNG 字节（Web/服务端打包下载）。
+pub fn export_png_pages_with(
+    provider: &dyn ResourceProvider,
+    params: &HandwritingParams,
+    seed: u64,
+) -> Result<Vec<Vec<u8>>, EngineError> {
+    let plans = plan_pages(provider, params, seed)?;
+    let mut out = Vec::with_capacity(plans.len());
+    for plan in &plans {
+        let page = render_planned_page_with_provider(provider, plan)?;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(page)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .map_err(|e| EngineError::Image(format!("PNG 编码失败：{e}")))?;
+        out.push(cursor.into_inner());
+    }
+    Ok(out)
+}
+
+/// 便捷入口：导出 PDF（位图层方案，300 DPI）。
+pub fn export_pdf(
+    params: &HandwritingParams,
+    out_path: &Path,
+    seed: u64,
+) -> Result<(), EngineError> {
+    let bytes = export_pdf_bytes_with(&FsProvider, params, seed)?;
+    std::fs::write(out_path, bytes).map_err(EngineError::Io)
 }
 
 /// 预览专用：边界提示叠加（对齐 Python 版 `workers._bounds_overlay`）。
@@ -1429,6 +1496,36 @@ mod tests {
                 index + 1
             );
         }
+    }
+
+    #[test]
+    fn pdf_and_png_bytes_export_match_plan_count() {
+        let Some(font) = system_font() else {
+            eprintln!("跳过：未找到系统 CJK 字体");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let bg = dir.path().join("bg.png");
+        let mut img = RgbImage::new(400, 300);
+        for px in img.pixels_mut() {
+            *px = Rgb([255, 255, 255]);
+        }
+        img.save(&bg).unwrap();
+
+        let mut params = make_params(&font, &bg);
+        params.text = "导出字节流分页测试。".repeat(20);
+        let seed = 9;
+
+        let plans = plan_pages(&FsProvider, &params, seed).unwrap();
+        let pdf = export_pdf_bytes_with(&FsProvider, &params, seed).unwrap();
+        assert!(pdf.starts_with(b"%PDF"));
+        let doc = lopdf::Document::load_mem(&pdf).unwrap();
+        assert_eq!(doc.get_pages().len(), plans.len());
+
+        let pngs = export_png_pages_with(&FsProvider, &params, seed).unwrap();
+        assert_eq!(pngs.len(), plans.len());
+        let first = image::load_from_memory(&pngs[0]).unwrap();
+        assert_eq!((first.width(), first.height()), (400, 300));
     }
 
     #[test]
