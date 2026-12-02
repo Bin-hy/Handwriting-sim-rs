@@ -10,6 +10,7 @@ pub mod font;
 pub mod layout;
 pub mod models;
 pub mod perturb;
+pub mod plan;
 pub mod presets;
 pub mod resource;
 pub mod shapes;

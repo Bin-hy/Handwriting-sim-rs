@@ -16,6 +16,7 @@ use crate::core::font::FontFace;
 use crate::core::layout;
 use crate::core::models::{Align, HandwritingParams, ParamsError, Paragraph, TextRegion};
 use crate::core::perturb;
+use crate::core::plan::{mix_seed, PagePlan, PackedMask, PlannedLayer, PlannedRegion};
 use crate::core::resource::{FsProvider, ResourceProvider};
 use crate::core::shapes;
 
@@ -721,17 +722,17 @@ struct RegionEntry {
 ///
 /// `first_background` 为第 1 页背景（决定画布尺寸），`page_background(index)`
 /// 返回第 index 页已缩放到统一尺寸的背景。
-fn generate_pages_with(
+/// 先排版、后光栅化：把主文字/区域/图形整理成逐页计划。
+///
+/// 掩码以 1 bit/像素压缩存储，避免百页文档同时持有整页 `Vec<bool>`。
+fn build_page_plans(
     provider: &dyn ResourceProvider,
     params: &HandwritingParams,
     font: Option<&FontFace>,
     seed: u64,
-    first_background: RgbImage,
-    page_background: &dyn Fn(usize) -> Result<RgbImage, EngineError>,
-) -> Result<Vec<RgbaImage>, EngineError> {
-    let width = first_background.width() as usize;
-    let height = first_background.height() as usize;
-
+    width: usize,
+    height: usize,
+) -> Result<Vec<PagePlan>, EngineError> {
     // 纯图形/纯背景文档不需要字体：此时不要预加载（否则一个失效的 font_path
     // 会让「只画符号」的文档报 Font 错误，与「图形不依赖字体」的设计矛盾）。
     let font_map = if has_renderable_content(params) {
@@ -772,9 +773,6 @@ fn generate_pages_with(
             )
         };
         let rrand = &mut StdRng::seed_from_u64(DefaultEngine::region_seed(seed, index));
-        // 区域排版：仅排版在所属单页内（超出框选区域的内容直接截断不跨页延伸）。
-        // 排版画布高度给足 4 倍盒高，避免"最后一行放不下被分到下一页"而被
-        // next() 整行丢弃——越界墨迹最终仍由 to_combined_mask 裁剪到盒高。
         let mask: Vec<bool> = if !rp.paragraphs.is_empty() {
             let resolver = |p: &str| font_map.get(p).map(|f| f.as_ref());
             layout::layout_paragraphs_styled(
@@ -791,8 +789,6 @@ fn generate_pages_with(
             .map(|p| p.to_combined_mask(rw, rh))
             .unwrap_or_else(|| vec![false; rw * rh])
         } else {
-            // 纯文本路径同样给足 4 倍盒高（与段落路径一致），避免换行后的
-            // 行因"放不下"被整行丢弃；超出盒高的墨迹由 truncate 裁剪回盒内
             let result = layout::layout_text(
                 &rp,
                 &font_r,
@@ -823,7 +819,6 @@ fn generate_pages_with(
         .len()
         .max(params.background_pages.len())
         .max(entries.iter().map(|e| e.target_page + 1).max().unwrap_or(0))
-        // 图形所在页必须计入，否则「只有图形、没有文字」的末页会被丢掉
         .max(
             params
                 .shapes
@@ -834,9 +829,6 @@ fn generate_pages_with(
         )
         .max(1);
 
-    // 页数兜底：`n_pages` 由「文字区域/图形页码 / 背景页数」直接决定，
-    // 一个坏页码（如 10000）会把渲染循环撑到上万页并 OOM（A4@300dpi 每页约 33MiB）。
-    // 2000 页已远超真实手写文档，超过直接报错而不是硬撑。
     if n_pages > MAX_RENDER_PAGES {
         return Err(EngineError::TooManyPages {
             pages: n_pages,
@@ -844,107 +836,211 @@ fn generate_pages_with(
         });
     }
 
-    let perturb_rng = &mut StdRng::seed_from_u64(DefaultEngine::perturb_seed(seed));
-    let mut out: Vec<RgbaImage> = Vec::with_capacity(n_pages);
-    for page_index in 0..n_pages {
-        let bg = page_background(page_index)?;
-        let mut canvas = bg.as_raw().clone();
-        // 区域先合成（仅在指定 target_page 渲染，重叠时主文字在上）
-        for e in &entries {
-            if page_index != e.target_page {
-                continue;
-            }
-            perturb::perturb_region_into(
-                &e.mask,
-                e.rw,
-                e.rh,
-                &e.local_params,
-                perturb_rng,
-                e.ox,
-                e.oy,
-                &mut canvas,
+    let mut plans: Vec<PagePlan> = (0..n_pages)
+        .map(|index| PagePlan {
+            index,
+            width,
+            height,
+            background_uri: DefaultEngine::background_page_path(params, index),
+            page_seed: mix_seed(seed, index),
+            fill: params.fill,
+            main_layers: Vec::new(),
+            regions: Vec::new(),
+            shapes: Vec::new(),
+        })
+        .collect();
+
+    for (index, page) in main_pages.into_iter().enumerate() {
+        if index >= plans.len() {
+            break;
+        }
+        plans[index].main_layers = page
+            .layers
+            .into_iter()
+            .map(|layer| PlannedLayer {
+                style: layer.style,
+                mask: PackedMask::pack(&layer.mask),
+            })
+            .collect();
+    }
+
+    for entry in entries {
+        if entry.target_page >= plans.len() {
+            continue;
+        }
+        plans[entry.target_page].regions.push(PlannedRegion {
+            local_params: entry.local_params,
+            ox: entry.ox,
+            oy: entry.oy,
+            rw: entry.rw,
+            rh: entry.rh,
+            mask: PackedMask::pack(&entry.mask),
+        });
+    }
+
+    for shape in &params.shapes {
+        let page = shape.page.max(1) as usize - 1;
+        if page < plans.len() {
+            plans[page].shapes.push(shape.clone());
+        }
+    }
+
+    Ok(plans)
+}
+
+/// 光栅化单页计划。调用方负责提供与计划同尺寸的背景；尺寸不一致时自动缩放。
+pub fn render_planned_page(plan: &PagePlan, background: &RgbImage) -> Result<RgbaImage, EngineError> {
+    let width = plan.width;
+    let height = plan.height;
+    let bg = if background.width() as usize == width && background.height() as usize == height {
+        background.clone()
+    } else {
+        DefaultEngine::resize_to_size(
+            background.clone(),
+            width as u32,
+            height as u32,
+        )
+    };
+    let mut canvas = bg.as_raw().clone();
+    let mut rng = StdRng::seed_from_u64(plan.page_seed);
+
+    // 区域先合成（重叠时主文字在上）。
+    for region in &plan.regions {
+        let mask = region.mask.unpack();
+        perturb::perturb_region_into(
+            &mask,
+            region.rw,
+            region.rh,
+            &region.local_params,
+            &mut rng,
+            region.ox,
+            region.oy,
+            &mut canvas,
+            width,
+            height,
+        );
+    }
+
+    // 主文字后合成：以当前画布为底（含区域墨迹），分层扰动/打印写入。
+    for layer in &plan.main_layers {
+        let mask = layer.mask.unpack();
+        if mask.iter().any(|&b| b) {
+            perturb::perturb_styled_layer_into(
+                &mask,
                 width,
                 height,
+                &layer.style,
+                &mut rng,
+                &mut canvas,
             );
         }
-        // 主文字后合成：以当前画布为底（含区域墨迹），分层扰动/打印写入
-        if page_index < main_pages.len() {
-            for layer in &main_pages[page_index].layers {
-                if layer.mask.iter().any(|&b| b) {
-                    perturb::perturb_styled_layer_into(
-                        &layer.mask,
-                        width,
-                        height,
-                        &layer.style,
-                        perturb_rng,
-                        &mut canvas,
-                    );
+    }
+
+    // 图形标注最后合成（批注语义：默认压在文字之上）。逐个图形合成，
+    // 数组顺序 = 叠放顺序；每个图形只在自身包围盒内分配掩码并直写。
+    for shape in &plan.shapes {
+        let color = shape.fill.unwrap_or(plan.fill);
+        let Some((bx, by, bw, bh, cov)) = shapes::shape_coverage(shape, width, height) else {
+            continue;
+        };
+        if !cov.iter().any(|&a| a > 0.004) {
+            continue;
+        }
+        let (cr, cg, cb) = (
+            f32::from(color[0]),
+            f32::from(color[1]),
+            f32::from(color[2]),
+        );
+        let page_row = width * 3;
+        for row in 0..bh {
+            let ty = by + row;
+            if ty >= height {
+                break;
+            }
+            let src = &cov[row * bw..(row + 1) * bw];
+            let dst_row = &mut canvas[ty * page_row + bx * 3..];
+            for (col, &a) in src.iter().enumerate() {
+                if a <= 0.004 {
+                    continue;
                 }
+                let t = col * 3;
+                if t + 2 >= dst_row.len() {
+                    continue;
+                }
+                let a = a.min(1.0);
+                let inv = 1.0 - a;
+                let px = &mut dst_row[t..t + 3];
+                px[0] = (cr * a + f32::from(px[0]) * inv).round().clamp(0.0, 255.0) as u8;
+                px[1] = (cg * a + f32::from(px[1]) * inv).round().clamp(0.0, 255.0) as u8;
+                px[2] = (cb * a + f32::from(px[2]) * inv).round().clamp(0.0, 255.0) as u8;
             }
         }
-        // 图形标注最后合成（批注语义：默认压在文字之上）。
-        //
-        // **逐个图形合成，而不是按颜色合并**：
-        // - 数组顺序 = 叠放顺序（后画的在上层），前端列表的「上移/下移一层」才有意义；
-        // - 命中测试也按数组倒序，视觉层次与点选结果一致（按色合并时两者会错位）；
-        // - 图形自身已在几何阶段注入手绘抖动，合成层做「零扰动直写」
-        //   （`perturb::draw_printed_mask`，等价于 σ=0 分支）：
-        //   不对整条线做旋转/平移，也不消耗 `perturb_rng`，
-        //   因此既有文字层的随机数消耗顺序不变（同 seed 预览=导出仍然成立）。
-        //
-        // 每个图形只在**自身包围盒**内分配掩码并直写（而非整页 mask + 整页扫描）：
-        // A4@300dpi 整页掩码 8.3MiB，50 个图形就是 400+MiB 的内存流量／页；
-        // 局部化后开销只与图形面积相关，且不随页面上图形数线性增长。
-        for shape in params
-            .shapes
-            .iter()
-            .filter(|s| s.page.max(1) as usize - 1 == page_index)
-        {
-            let color = shape.fill.unwrap_or(params.fill);
-            let Some((bx, by, bw, bh, cov)) = shapes::shape_coverage(shape, width, height) else {
-                continue; // 完全在页面外 / 退化尺寸
-            };
-            if !cov.iter().any(|&a| a > 0.004) {
-                continue;
-            }
-            // 覆盖率 → 画布：按 alpha 混合写入，而不是布尔掩码直写。
-            // 图形自身已带 1px 抗锯齿与像素级毛边，直写会把软边重新拍成硬边，
-            // 于是「手绘」又变回「矢量图形」——这一步是柔边落墨的关键。
-            let (cr, cg, cb) = (
-                f32::from(color[0]),
-                f32::from(color[1]),
-                f32::from(color[2]),
-            );
-            let page_row = width * 3;
-            for row in 0..bh {
-                let ty = by + row;
-                if ty >= height {
-                    break;
-                }
-                let src = &cov[row * bw..(row + 1) * bw];
-                let dst_row = &mut canvas[ty * page_row + bx * 3..];
-                for (col, &a) in src.iter().enumerate() {
-                    if a <= 0.004 {
-                        continue;
-                    }
-                    let t = col * 3;
-                    if t + 2 >= dst_row.len() {
-                        continue;
-                    }
-                    let a = a.min(1.0);
-                    let inv = 1.0 - a;
-                    let px = &mut dst_row[t..t + 3];
-                    px[0] = (cr * a + f32::from(px[0]) * inv).round().clamp(0.0, 255.0) as u8;
-                    px[1] = (cg * a + f32::from(px[1]) * inv).round().clamp(0.0, 255.0) as u8;
-                    px[2] = (cb * a + f32::from(px[2]) * inv).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        out.push(rgba_from_rgb(&canvas, width, height));
+    }
+
+    Ok(rgba_from_rgb(&canvas, width, height))
+}
+
+/// 从 provider 加载计划对应背景并渲染单页。
+pub fn render_planned_page_with_provider(
+    provider: &dyn ResourceProvider,
+    plan: &PagePlan,
+) -> Result<RgbaImage, EngineError> {
+    let background = DefaultEngine::load_background(provider, &plan.background_uri)?;
+    render_planned_page(plan, &background)
+}
+
+/// 统一的多页生成器：预览（降采样参数 + 缩略底图）与导出（原始参数 +
+/// 全分辨率底图）共用同一段编排逻辑，保证同 seed 输出一致。
+fn generate_pages_with(
+    provider: &dyn ResourceProvider,
+    params: &HandwritingParams,
+    font: Option<&FontFace>,
+    seed: u64,
+    first_background: RgbImage,
+    page_background: &dyn Fn(usize) -> Result<RgbImage, EngineError>,
+) -> Result<Vec<RgbaImage>, EngineError> {
+    let width = first_background.width() as usize;
+    let height = first_background.height() as usize;
+    let plans = build_page_plans(provider, params, font, seed, width, height)?;
+    let mut out = Vec::with_capacity(plans.len());
+    for plan in &plans {
+        let bg = page_background(plan.index)?;
+        out.push(render_planned_page(plan, &bg)?);
     }
     Ok(out)
 }
 
+/// 生成页面计划（全分辨率）。Web 预览可用 `plan_pages_with_size` 指定缩略尺寸。
+pub fn plan_pages(
+    provider: &dyn ResourceProvider,
+    params: &HandwritingParams,
+    seed: u64,
+) -> Result<Vec<PagePlan>, EngineError> {
+    params.validate_with(false)?;
+    let background = DefaultEngine::load_background(provider, &params.background_path)?;
+    let font = load_font_if_needed(provider, params, has_renderable_content(params))?;
+    build_page_plans(
+        provider,
+        params,
+        font.as_ref(),
+        seed,
+        background.width() as usize,
+        background.height() as usize,
+    )
+}
+
+/// 生成指定画布尺寸的页面计划（预览降采样路径）。
+pub fn plan_pages_with_size(
+    provider: &dyn ResourceProvider,
+    params: &HandwritingParams,
+    seed: u64,
+    width: usize,
+    height: usize,
+) -> Result<Vec<PagePlan>, EngineError> {
+    params.validate_with(false)?;
+    let font = load_font_if_needed(provider, params, has_renderable_content(params))?;
+    build_page_plans(provider, params, font.as_ref(), seed, width, height)
+}
 
 impl Engine for DefaultEngine {
     fn render_preview(&self, params: &HandwritingParams) -> Result<RgbaImage, EngineError> {
@@ -1273,6 +1369,9 @@ mod tests {
             r"C:\Windows\Fonts\simkai.ttf",
             r"C:\Windows\Fonts\arial.ttf",
             r"/System/Library/Fonts/PingFang.ttc",
+            r"/System/Library/Fonts/Hiragino Sans GB.ttc",
+            r"/System/Library/Fonts/STHeiti Medium.ttc",
+            r"/System/Library/Fonts/Supplemental/Songti.ttc",
             r"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         ];
         CANDIDATES
@@ -1294,6 +1393,41 @@ mod tests {
             font_size: 30.0,
             line_spacing: 40.0,
             ..HandwritingParams::default()
+        }
+    }
+
+    #[test]
+    fn planned_pages_match_full_render() {
+        let Some(font) = system_font() else {
+            eprintln!("跳过：未找到系统 CJK 字体");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let bg = dir.path().join("bg.png");
+        let mut img = RgbImage::new(400, 300);
+        for px in img.pixels_mut() {
+            *px = Rgb([255, 255, 255]);
+        }
+        img.save(&bg).unwrap();
+
+        let mut params = make_params(&font, &bg);
+        params.text = "手写模拟器分页测试。".repeat(40);
+        let seed = 123;
+
+        let full = DefaultEngine::new(seed).render_pages(&params).unwrap();
+        let plans = plan_pages(&FsProvider, &params, seed).unwrap();
+        assert_eq!(plans.len(), full.len());
+        assert!(plans.len() > 1, "测试文本应产生多页");
+
+        let bg_img = image::open(&bg).unwrap().to_rgb8();
+        for (index, plan) in plans.iter().enumerate() {
+            let single = render_planned_page(plan, &bg_img).unwrap();
+            assert_eq!(
+                single.as_raw(),
+                full[index].as_raw(),
+                "第 {} 页单独渲染应与全量渲染逐像素一致",
+                index + 1
+            );
         }
     }
 
