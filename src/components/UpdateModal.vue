@@ -15,7 +15,7 @@ import {
   useMessage,
 } from "naive-ui";
 
-import { api } from "../api";
+import { api } from "@api";
 import {
   APP_VERSION,
   closeUpdateModal,

@@ -1,8 +1,10 @@
 import type { DocxImportOutput, UiParams } from "../../types";
 import type { WorkerRequest, WorkerResponse, WorkerPage } from "./renderProtocol";
 
+type SuccessResponse = Extract<WorkerResponse, { ok: true }>;
+
 interface Pending {
-  resolve: (value: WorkerResponse) => void;
+  resolve: (value: SuccessResponse) => void;
   reject: (error: Error) => void;
   timer: number;
 }
@@ -27,30 +29,39 @@ export class RenderClient {
     };
   }
 
-  putAsset(uri: string, bytes: Uint8Array): Promise<void> {
+  async putAsset(uri: string, bytes: Uint8Array): Promise<void> {
     const buffer = bytes.slice().buffer;
-    return this.call<void>({ type: "putAsset", uri, bytes: buffer }, [buffer]);
+    await this.call({ type: "putAsset", uri, bytes: buffer }, [buffer]);
   }
 
-  clearAssets(): Promise<void> {
-    return this.call<void>({ type: "clearAssets" });
+  async clearAssets(): Promise<void> {
+    await this.call({ type: "clearAssets" });
   }
 
-  pageCount(params: UiParams, seed: number): Promise<number> {
-    return this.call<number>({ type: "pageCount", params, seed }).then((n) => n ?? 0);
+  async pageCount(params: UiParams, seed: number): Promise<number> {
+    const msg = await this.call({ type: "pageCount", params, seed });
+    return msg.pageCount ?? 0;
   }
 
-  renderPreview(params: UiParams, seed: number): Promise<{ pageCount: number; pages: WorkerPage[] }> {
-    return this.call<{ pageCount: number; pages: WorkerPage[] }>({ type: "renderPreview", params, seed });
+  async renderPreview(
+    params: UiParams,
+    seed: number,
+  ): Promise<{ pageCount: number; pages: WorkerPage[] }> {
+    const msg = await this.call({ type: "renderPreview", params, seed });
+    return { pageCount: msg.pageCount ?? 0, pages: msg.pages ?? [] };
   }
 
-  renderPage(params: UiParams, page: number, seed: number): Promise<ArrayBuffer> {
-    return this.call<ArrayBuffer>({ type: "renderPage", params, page, seed });
+  async renderPage(params: UiParams, page: number, seed: number): Promise<ArrayBuffer> {
+    const msg = await this.call({ type: "renderPage", params, page, seed });
+    if (!msg.png) throw new Error("渲染结果缺少 PNG");
+    return msg.png;
   }
 
-  parseDocx(bytes: Uint8Array, fontSize: number): Promise<DocxImportOutput> {
+  async parseDocx(bytes: Uint8Array, fontSize: number): Promise<DocxImportOutput> {
     const buffer = bytes.slice().buffer;
-    return this.call<DocxImportOutput>({ type: "parseDocx", bytes: buffer, fontSize }, [buffer]);
+    const msg = await this.call({ type: "parseDocx", bytes: buffer, fontSize }, [buffer]);
+    if (!msg.docx) throw new Error("docx 解析结果为空");
+    return msg.docx;
   }
 
   dispose(): void {
@@ -62,32 +73,19 @@ export class RenderClient {
     this.pending.clear();
   }
 
-  private call<T>(
+  private call(
     req: { type: WorkerRequest["type"]; [key: string]: unknown },
     transfer: Transferable[] = [],
-  ): Promise<T> {
+  ): Promise<SuccessResponse> {
     const id = ++this.seq;
     const message = { ...req, id } as unknown as WorkerRequest;
-    return new Promise<T>((resolve, reject) => {
+    return new Promise<SuccessResponse>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
         reject(new Error("渲染超时"));
       }, 60_000);
-      this.pending.set(id, {
-        resolve: (value) => resolve(extract<T>(value)),
-        reject,
-        timer,
-      });
+      this.pending.set(id, { resolve, reject, timer });
       this.worker.postMessage(message, transfer);
     });
   }
-}
-
-function extract<T>(msg: WorkerResponse): T {
-  if (!msg.ok) throw new Error("渲染失败");
-  if (msg.pages) return msg.pages as T;
-  if (msg.png) return msg.png as T;
-  if (msg.pageCount !== undefined) return msg.pageCount as T;
-  if (msg.docx) return msg.docx as T;
-  return undefined as T;
 }

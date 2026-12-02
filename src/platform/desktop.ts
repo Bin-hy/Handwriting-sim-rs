@@ -1,6 +1,6 @@
 import type { AssetManifest } from "../generated";
 import type { DocxImportOutput, UiParams } from "../types";
-import { api, assetUrl, dialogs } from "../api";
+import { api, assetUrl, dialogs } from "@api";
 import type {
   AssetFile,
   DocumentImportResult,

@@ -162,6 +162,8 @@ export interface UiParams {
 /** render_preview 返回的单页预览 PNG */
 export interface PngPage {
   path: string;
+  /** Web 端直接给出 Blob URL；桌面端为空，由 path 经 assetUrl 转换。 */
+  url?: string;
   width: number;
   height: number;
 }

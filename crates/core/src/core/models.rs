@@ -616,17 +616,20 @@ impl HandwritingParams {
         if has_content && self.font_path.is_empty() {
             return Err(ParamsError::NoFont);
         }
+        #[cfg(not(feature = "wasm"))]
         if has_content && !std::path::Path::new(&self.font_path).is_file() {
             return Err(ParamsError::FontMissing(self.font_path.clone()));
         }
         if self.background_path.is_empty() && self.background_pages.is_empty() {
             return Err(ParamsError::NoBackground);
         }
+        #[cfg(not(feature = "wasm"))]
         if !self.background_path.is_empty()
             && !std::path::Path::new(&self.background_path).is_file()
         {
             return Err(ParamsError::BackgroundMissing(self.background_path.clone()));
         }
+        #[cfg(not(feature = "wasm"))]
         for (i, page_bg) in self.background_pages.iter().enumerate() {
             if !std::path::Path::new(page_bg).is_file() {
                 return Err(ParamsError::BackgroundPageMissing {
@@ -662,6 +665,7 @@ impl HandwritingParams {
         }
         for (i, role) in self.roles.iter().enumerate() {
             let index = i + 1;
+            #[cfg(not(feature = "wasm"))]
             if !role.font_path.is_empty() && !std::path::Path::new(&role.font_path).is_file() {
                 return Err(ParamsError::RoleFontMissing {
                     index,
@@ -685,6 +689,7 @@ impl HandwritingParams {
             if region.page < 1 {
                 return Err(ParamsError::RegionPage { index });
             }
+            #[cfg(not(feature = "wasm"))]
             if !region.font_path.is_empty() && !std::path::Path::new(&region.font_path).is_file() {
                 return Err(ParamsError::RegionFontMissing {
                     index,

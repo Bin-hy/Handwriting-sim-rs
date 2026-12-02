@@ -9,7 +9,7 @@
 
 import { computed, onMounted } from "vue";
 import { NAutoComplete, NButton, NPopselect } from "naive-ui";
-import { dialogs } from "../api";
+import { dialogs } from "@api";
 import { initSystemFonts, store } from "../store";
 
 const props = withDefaults(

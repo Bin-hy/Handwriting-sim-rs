@@ -41,3 +41,8 @@ Thumbs.db
 # Web WASM build artifacts
 /src/wasm/pkg/
 /crates/wasm/pkg/
+
+# Web assets/test artifacts
+/web-assets/
+/data/
+/handwrite.db

@@ -4,6 +4,10 @@
     "useDefineForClassFields": true,
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "baseUrl": ".",
+    "paths": {
+      "@api": ["src/api.desktop.ts"]
+    },
     "lib": ["ES2021", "DOM", "DOM.Iterable"],
     "strict": true,
     "noUnusedLocals": true,

@@ -7,7 +7,7 @@
 import { nextTick, reactive, watch } from "vue";
 import { createDiscreteApi } from "naive-ui";
 import { useDebounceFn } from "@vueuse/core";
-import { api, assetUrl, dialogs } from "./api";
+import { api, assetUrl, dialogs } from "@api";
 import type {
   SystemFontItem,
   UiHandwritingRole,
@@ -1071,7 +1071,7 @@ export async function doRender(): Promise<void> {
     if (seq !== renderSeq) return;
     const stamp = Date.now();
     store.previewPages = pages.map((p) => ({
-      url: `${assetUrl(p.path)}?v=${stamp}`,
+      url: p.url ?? `${assetUrl(p.path)}?v=${stamp}`,
       width: p.width,
       height: p.height,
     }));

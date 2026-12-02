@@ -6,6 +6,7 @@ pub struct Config {
     pub port: u16,
     pub database_url: String,
     pub storage_dir: String,
+    pub assets_dir: String,
 }
 
 impl Config {
@@ -19,11 +20,14 @@ impl Config {
             .unwrap_or_else(|_| "sqlite://handwrite.db?mode=rwc".into());
         let storage_dir = env::var("HANDWRITE_STORAGE_DIR")
             .unwrap_or_else(|_| "data/storage".into());
+        let assets_dir = env::var("HANDWRITE_ASSETS_DIR")
+            .unwrap_or_else(|_| "web-assets".into());
         Ok(Self {
             host,
             port,
             database_url,
             storage_dir,
+            assets_dir,
         })
     }
 }

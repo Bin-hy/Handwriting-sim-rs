@@ -22,7 +22,7 @@ import {
   NTooltip,
   useMessage,
 } from "naive-ui";
-import { api } from "../api";
+import { api } from "@api";
 import FontPicker from "./FontPicker.vue";
 import RegionTextEditor from "./RegionTextEditor.vue";
 import {
