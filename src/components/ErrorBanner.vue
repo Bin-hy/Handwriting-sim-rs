@@ -48,6 +48,11 @@ function close(): void {
       <template v-else-if="store.errorKind === 'background'">
         <NButton size="tiny" type="primary" @click="pickBackground()">选择纸张</NButton>
       </template>
+      <template v-else-if="store.errorKind === 'math'">
+        <NButton size="tiny" type="primary" @click="openHelpModal('tips')">
+          查看公式语法
+        </NButton>
+      </template>
       <template v-else>
         <NButton size="tiny" @click="openHelpModal('quickstart')">打开教程</NButton>
       </template>

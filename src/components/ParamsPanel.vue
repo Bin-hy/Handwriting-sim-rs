@@ -20,6 +20,7 @@ import {
   NInputNumber,
   NSelect,
   NSlider,
+  NSwitch,
 } from "naive-ui";
 import FontPicker from "./FontPicker.vue";
 import RegionDialog from "./RegionDialog.vue";
@@ -48,6 +49,14 @@ import {
   store,
   workflowMode,
 } from "../store";
+
+const mathStyleOptions = [
+  { label: "常规", value: 0 },
+  { label: "倾斜", value: 1 },
+  { label: "粗体", value: 2 },
+  { label: "工整", value: 3 },
+  { label: "随意", value: 4 },
+];
 
 const presetOptions = computed(() => {
   const options = store.presets.map((p) => ({ label: p.name, value: p.path }));
@@ -348,6 +357,29 @@ function expandRegions(): void {
               <NInputNumber v-model:value="store.fontSize" size="small" :min="8" :max="200" :show-button="false" />
               <span></span>
               <NInputNumber v-model:value="store.fontSizeSigma" size="small" :min="0" :max="20" :show-button="false" />
+            </div>
+          </div>
+
+          <div class="group-card">
+            <span class="group-legend">数学公式</span>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+              <span class="field-label" style="width: auto">识别 LaTeX 公式</span>
+              <NSwitch v-model:value="store.mathEnabled" size="small" />
+            </div>
+            <div
+              v-if="store.mathEnabled"
+              style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px"
+            >
+              <span class="field-label" style="width: auto">符号风格</span>
+              <NSelect
+                v-model:value="store.mathSymbolStyleIndex"
+                size="small"
+                :options="mathStyleOptions"
+                style="width: 110px"
+              />
+            </div>
+            <div class="hint-line" style="margin-top: 6px">
+              支持 $...$、$$...$$、\(...\)、\[...\]；\$ 转义。关闭后按普通文字渲染。
             </div>
           </div>
 

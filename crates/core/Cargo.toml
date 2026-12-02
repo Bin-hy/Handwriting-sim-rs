@@ -37,6 +37,14 @@ fast_image_resize = { version = "6", features = ["rayon"] }
 # PDF 底图栅格化（对应 Python 版 pypdfium2）：运行时需 pdfium 动态库
 # （exe 旁 pdfium.dll 或系统 PATH；缺失时导入 PDF 给出明确提示）。
 pdfium-render = "0.9"
+# LaTeX 数学公式：RaTeX（MIT，KaTeX 兼容的纯 Rust 排版引擎）。
+# 关闭默认 mhchem 特性：首版不承诺化学式，避免额外正则依赖。
+# 锁精确版本：0.1.x API 尚未稳定。
+ratex-parser = { version = "=0.1.16", default-features = false }
+ratex-layout = { version = "=0.1.16", default-features = false }
+ratex-types = "=0.1.16"
+ratex-font = "=0.1.16"
+ratex-katex-fonts = "=0.1.16"
 
 [dev-dependencies]
 tempfile = "3"

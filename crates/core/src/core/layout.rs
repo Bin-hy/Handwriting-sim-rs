@@ -11,6 +11,7 @@ use rand::RngExt;
 use rand_distr::{Distribution, Normal};
 
 use crate::core::font::FontFace;
+use crate::core::math::{MathContext, MathWarning};
 use crate::core::models::{Align, HandwritingParams, MiswriteMode, Paragraph, StrikeoutStyle};
 
 /// 字体解析器函数类型别名。
@@ -63,10 +64,18 @@ impl PerturbStyle {
     }
 }
 
+/// 图层来源：普通文字与公式墨迹分开扰动，避免改变文字的随机序列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerKind {
+    Text,
+    Math,
+}
+
 /// 单个样式层的掩码数据。
 #[derive(Debug, Clone)]
 pub struct StyledLayer {
     pub style: PerturbStyle,
+    pub kind: LayerKind,
     pub mask: Vec<bool>,
 }
 
@@ -77,6 +86,10 @@ pub struct StyledLine {
     pub mask: Option<Vec<bool>>,
     /// 相对该行绘制基线的垂直偏移。
     pub offset: f32,
+    /// 该行垂直推进量；无公式时等于 line_spacing。
+    pub advance: f32,
+    /// 该行产生的公式提示。
+    pub warnings: Vec<MathWarning>,
     /// 各样式分层。
     pub layers: Vec<StyledLayer>,
 }
@@ -85,6 +98,7 @@ pub struct StyledLine {
 #[derive(Debug, Clone)]
 pub struct StyledPage {
     pub layers: Vec<StyledLayer>,
+    pub warnings: Vec<MathWarning>,
 }
 
 impl StyledPage {
@@ -100,16 +114,32 @@ impl StyledPage {
         }
         mask
     }
+
+    /// 合并指定来源的图层为单一布尔掩码。
+    pub fn to_combined_mask_for(&self, kind: LayerKind, width: usize, height: usize) -> Vec<bool> {
+        let mut mask = vec![false; width * height];
+        for layer in self.layers.iter().filter(|l| l.kind == kind) {
+            for (idx, &b) in layer.mask.iter().enumerate() {
+                if b && idx < mask.len() {
+                    mask[idx] = true;
+                }
+            }
+        }
+        mask
+    }
 }
 
 /// 一页排版结果。
 pub struct LayoutResult {
-    /// `width * height` 的前景掩码（逐行）。
+    /// `width * height` 的普通文字前景掩码（逐行）。
     pub mask: Vec<bool>,
+    /// 公式墨迹掩码；无公式时为空。
+    pub math_mask: Vec<bool>,
     /// 本页消费的字符数（含换行符）。
     pub consumed: usize,
+    /// 公式相关提示。
+    pub warnings: Vec<MathWarning>,
 }
-
 
 /// 在掩码中画一条带厚度的线段（删除线 / 符号图形基元）。逐行 bool 掩码，越界自动忽略。
 #[allow(clippy::too_many_arguments)]
@@ -304,8 +334,17 @@ fn draw_miswrite(
         let rx_offset = rng.random_range(-size * 0.03..=size * 0.03);
         let ry_offset = rng.random_range(-size * 0.03..=size * 0.03);
         let small_x = x + wrong_advance * 0.45 + rx_offset;
-        let small_baseline = (y_top - size * 0.45 + font.ascent(small) + ry_offset).max(font.ascent(small));
-        font.rasterize(correct_ch, small, small_x, small_baseline, mask, width, height);
+        let small_baseline =
+            (y_top - size * 0.45 + font.ascent(small) + ry_offset).max(font.ascent(small));
+        font.rasterize(
+            correct_ch,
+            small,
+            small_x,
+            small_baseline,
+            mask,
+            width,
+            height,
+        );
     }
 }
 
@@ -339,6 +378,54 @@ pub fn layout_text(
     height: usize,
     force_first_line: bool,
 ) -> LayoutResult {
+    if !params.math_enabled {
+        return layout_text_plain(
+            params,
+            font,
+            rng,
+            text,
+            start,
+            width,
+            height,
+            force_first_line,
+        );
+    }
+    let scanned = crate::core::math::scan::scan(text, true);
+    if !scanned.has_formula {
+        return layout_text_plain(
+            params,
+            font,
+            rng,
+            text,
+            start,
+            width,
+            height,
+            force_first_line,
+        );
+    }
+    layout_text_math(
+        params,
+        font,
+        rng,
+        start,
+        width,
+        height,
+        force_first_line,
+        &scanned,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_text_plain(
+    params: &HandwritingParams,
+    font: &FontFace,
+    rng: &mut impl Rng,
+    text: &str,
+    start: usize,
+    width: usize,
+    height: usize,
+    force_first_line: bool,
+) -> LayoutResult {
     let width_f = width as f32;
     let mut mask = vec![false; width * height];
 
@@ -346,7 +433,12 @@ pub fn layout_text(
     if start >= chars.len() {
         // 纯背景预览（无文字）时不加载字体也合法：这里 font 由调用方提供，
         // 直接返回空掩码即可
-        return LayoutResult { mask, consumed: start };
+        return LayoutResult {
+            mask,
+            math_mask: Vec::new(),
+            consumed: start,
+            warnings: Vec::new(),
+        };
     }
     let text_len = chars.len();
     let line_spacing = params.total_line_spacing();
@@ -378,7 +470,12 @@ pub fn layout_text(
         let line_start_i = i;
         loop {
             if i >= text_len {
-                return LayoutResult { mask, consumed: i };
+                return LayoutResult {
+                    mask,
+                    math_mask: Vec::new(),
+                    consumed: i,
+                    warnings: Vec::new(),
+                };
             }
             let ch = chars[i];
             if ch == '\n' {
@@ -422,7 +519,15 @@ pub fn layout_text(
 
             let offset = font.glyph_width(wrong_ch, size);
             let baseline_y = yj + font.ascent(size);
-            font.rasterize(wrong_ch, size, x.round(), baseline_y, &mut mask, width, height);
+            font.rasterize(
+                wrong_ch,
+                size,
+                x.round(),
+                baseline_y,
+                &mut mask,
+                width,
+                height,
+            );
 
             let char_x = x;
             x += params.word_spacing + offset + word_noise;
@@ -443,7 +548,12 @@ pub fn layout_text(
             }
 
             if i >= text_len {
-                return LayoutResult { mask, consumed: i };
+                return LayoutResult {
+                    mask,
+                    math_mask: Vec::new(),
+                    consumed: i,
+                    warnings: Vec::new(),
+                };
             }
         }
         if i == line_start_i && i < text_len {
@@ -451,7 +561,483 @@ pub fn layout_text(
         }
         y += line_spacing;
     }
-    LayoutResult { mask, consumed: i }
+    LayoutResult {
+        mask,
+        math_mask: Vec::new(),
+        consumed: i,
+        warnings: Vec::new(),
+    }
+}
+
+fn formula_line_advance(raw_h: f32, scale: f32, line_spacing: f32, font_size: f32) -> f32 {
+    raw_h * scale + (line_spacing - font_size).max(0.0)
+}
+
+fn atom_char_len(atom: &crate::core::math::scan::Atom) -> usize {
+    match atom {
+        crate::core::math::scan::Atom::Text(_) | crate::core::math::scan::Atom::Newline => 1,
+        crate::core::math::scan::Atom::Formula(f) => f.source_chars,
+    }
+}
+
+/// 空消费一次主 RNG，顺序与逐字符排版一致；用于公式区间保持随机序列。
+fn consume_text_rng(
+    params: &HandwritingParams,
+    rng: &mut impl Rng,
+    normal_line: &Normal<f64>,
+    normal_word: &Normal<f64>,
+    normal_font: &Normal<f64>,
+    normal_strike: &Normal<f64>,
+) {
+    let _ = normal_line.sample(rng);
+    if params.font_size_sigma > 0.0 {
+        let _ = normal_font.sample(rng);
+    }
+    let _ = normal_word.sample(rng);
+    if params.miswrite_rate > 0.0 && rng.random_bool(f64::from(params.miswrite_rate)) {
+        let _ = normal_strike.sample(rng);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_text_char(
+    params: &HandwritingParams,
+    font: &FontFace,
+    rng: &mut impl Rng,
+    ch: char,
+    x: &mut f32,
+    y: f32,
+    mask: &mut [bool],
+    width: usize,
+    height: usize,
+    normal_line: &Normal<f64>,
+    normal_word: &Normal<f64>,
+    normal_font: &Normal<f64>,
+    normal_strike: &Normal<f64>,
+) {
+    let yj = y + normal_line.sample(rng) as f32;
+    let mut size = params.font_size;
+    if params.font_size_sigma > 0.0 {
+        size = (params.font_size + normal_font.sample(rng) as f32)
+            .round()
+            .max(0.0);
+    }
+    let size = size.max(1.0);
+    let word_noise = normal_word.sample(rng) as f32;
+
+    let mut is_miswrite = false;
+    let mut wrong_ch = ch;
+    let mut angle = 0.0;
+    if params.miswrite_rate > 0.0 && rng.random_bool(f64::from(params.miswrite_rate)) {
+        is_miswrite = true;
+        wrong_ch = get_wrong_char(ch, rng);
+        angle = normal_strike.sample(rng) as f32;
+    }
+
+    let offset = font.glyph_width(wrong_ch, size);
+    let baseline_y = yj + font.ascent(size);
+    font.rasterize(wrong_ch, size, x.round(), baseline_y, mask, width, height);
+
+    let char_x = *x;
+    *x += params.word_spacing + offset + word_noise;
+
+    if is_miswrite {
+        match params.miswrite_rewrite_mode {
+            MiswriteMode::Above => {
+                draw_miswrite(
+                    mask,
+                    width,
+                    height,
+                    font,
+                    wrong_ch,
+                    ch,
+                    char_x,
+                    yj,
+                    size,
+                    angle,
+                    true,
+                    params.miswrite_strikeout_style,
+                    rng,
+                );
+            }
+            MiswriteMode::Rewrite => {
+                draw_miswrite(
+                    mask,
+                    width,
+                    height,
+                    font,
+                    wrong_ch,
+                    ch,
+                    char_x,
+                    yj,
+                    size,
+                    angle,
+                    false,
+                    params.miswrite_strikeout_style,
+                    rng,
+                );
+                font.rasterize(ch, size, x.round(), baseline_y, mask, width, height);
+                *x += font.glyph_width(ch, size) + params.word_spacing;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_raw_text(
+    params: &HandwritingParams,
+    font: &FontFace,
+    rng: &mut impl Rng,
+    raw: &str,
+    x: &mut f32,
+    y: f32,
+    mask: &mut [bool],
+    width: usize,
+    height: usize,
+    normal_line: &Normal<f64>,
+    normal_word: &Normal<f64>,
+    normal_font: &Normal<f64>,
+    normal_strike: &Normal<f64>,
+) {
+    for ch in raw.chars() {
+        if ch == '\n' {
+            continue;
+        }
+        place_text_char(
+            params,
+            font,
+            rng,
+            ch,
+            x,
+            y,
+            mask,
+            width,
+            height,
+            normal_line,
+            normal_word,
+            normal_font,
+            normal_strike,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_text_math(
+    params: &HandwritingParams,
+    font: &FontFace,
+    rng: &mut impl Rng,
+    start: usize,
+    width: usize,
+    height: usize,
+    force_first_line: bool,
+    scanned: &crate::core::math::scan::ScanOutput,
+) -> LayoutResult {
+    use crate::core::math::scan::Atom;
+    use crate::core::math::{formula, raster};
+
+    let width_f = width as f32;
+    let height_f = height as f32;
+    let mut mask = vec![false; width * height];
+    let mut math_mask = vec![false; width * height];
+    let mut warnings = scanned.warnings.clone();
+    let line_spacing = params.total_line_spacing();
+    let end_chars = params.end_chars.as_str();
+    let start_chars = params.start_chars.as_str();
+
+    let normal_line = Normal::new(0.0, f64::from(params.line_spacing_sigma)).unwrap();
+    let normal_word = Normal::new(0.0, f64::from(params.word_spacing_sigma)).unwrap();
+    let normal_font = Normal::new(0.0, f64::from(params.font_size_sigma)).unwrap();
+    let normal_strike = Normal::new(0.0, 0.15).unwrap();
+
+    // 把字符索引 start 映射到 atom 边界；公式不可拆分，落在公式内部时从公式之后开始。
+    let mut atom_idx = 0usize;
+    let mut consumed_chars = 0usize;
+    while atom_idx < scanned.atoms.len() && consumed_chars < start {
+        consumed_chars += atom_char_len(&scanned.atoms[atom_idx]);
+        atom_idx += 1;
+    }
+    let mut i = consumed_chars;
+
+    let mut y = if force_first_line {
+        if height_f > params.font_size * 1.8 || params.top_margin > 0.0 {
+            params.top_margin
+        } else {
+            ((height_f - params.font_size) / 2.0).max(0.0)
+        }
+    } else {
+        params.first_line_y()
+    };
+    let mut first_line = true;
+    let mut math_ctx = MathContext::with_style(params.math_symbol_style);
+
+    while y <= height_f - params.bottom_margin - params.font_size
+        || (force_first_line && first_line)
+    {
+        first_line = false;
+        let mut x = params.left_margin;
+        let line_start_atom = atom_idx;
+        let mut line_has_content = false;
+        let mut line_advance = line_spacing;
+
+        loop {
+            let Some(atom) = scanned.atoms.get(atom_idx) else {
+                return LayoutResult {
+                    mask,
+                    math_mask,
+                    consumed: i,
+                    warnings,
+                };
+            };
+            match atom {
+                Atom::Newline => {
+                    atom_idx += 1;
+                    i += 1;
+                    break;
+                }
+                Atom::Text(ch) => {
+                    if line_has_content {
+                        if x > width_f - params.right_margin - 2.0 * params.font_size
+                            && start_chars.contains(*ch)
+                        {
+                            break;
+                        }
+                        if x > width_f - params.right_margin - params.font_size
+                            && !end_chars.contains(*ch)
+                        {
+                            break;
+                        }
+                    }
+                    place_text_char(
+                        params,
+                        font,
+                        rng,
+                        *ch,
+                        &mut x,
+                        y,
+                        &mut mask,
+                        width,
+                        height,
+                        &normal_line,
+                        &normal_word,
+                        &normal_font,
+                        &normal_strike,
+                    );
+                    line_has_content = true;
+                    atom_idx += 1;
+                    i += 1;
+                }
+                Atom::Formula(f) => {
+                    // 保持开关公式前后的主 RNG 序列一致。
+                    for _ in 0..f.source_chars {
+                        consume_text_rng(
+                            params,
+                            rng,
+                            &normal_line,
+                            &normal_word,
+                            &normal_font,
+                            &normal_strike,
+                        );
+                    }
+
+                    let layout = match formula::layout_formula(
+                        &f.source,
+                        f.display,
+                        font,
+                        &params.font_path,
+                        &mut math_ctx,
+                    ) {
+                        Ok(layout) => layout,
+                        Err(mut warning) => {
+                            warning.span = warning.span.or(Some(f.span));
+                            warnings.push(warning);
+                            // 解析失败：按完整原文（含定界符）回退
+                            place_raw_text(
+                                params,
+                                font,
+                                rng,
+                                &f.raw,
+                                &mut x,
+                                y,
+                                &mut mask,
+                                width,
+                                height,
+                                &normal_line,
+                                &normal_word,
+                                &normal_font,
+                                &normal_strike,
+                            );
+                            line_has_content = true;
+                            atom_idx += 1;
+                            i += f.source_chars.max(1);
+                            continue;
+                        }
+                    };
+
+                    let fsize = params.font_size;
+                    let raw_w = layout.list.width as f32 * fsize;
+                    let raw_h = (layout.list.height + layout.list.depth) as f32 * fsize;
+
+                    if f.display {
+                        if line_has_content {
+                            // 独立公式必须从新行开始；当前行结束，下一轮再排公式。
+                            break;
+                        }
+                        let avail_w = (width_f - params.left_margin - params.right_margin).max(1.0);
+                        let avail_h =
+                            (height_f - y - params.bottom_margin - params.font_size).max(1.0);
+                        let scale = (avail_w / raw_w.max(1.0))
+                            .min(avail_h / raw_h.max(1.0))
+                            .min(1.0);
+                        if scale < 0.5 {
+                            warnings.push(MathWarning::new(
+                                Some(f.span),
+                                &f.source,
+                                crate::core::math::MathWarningKind::Scaled,
+                                "独立公式超出可用区域，已回退原文".to_string(),
+                            ));
+                            place_raw_text(
+                                params,
+                                font,
+                                rng,
+                                &f.raw,
+                                &mut x,
+                                y,
+                                &mut mask,
+                                width,
+                                height,
+                                &normal_line,
+                                &normal_word,
+                                &normal_font,
+                                &normal_strike,
+                            );
+                        } else {
+                            if scale < 0.999 {
+                                warnings.push(MathWarning::new(
+                                    Some(f.span),
+                                    &f.source,
+                                    crate::core::math::MathWarningKind::Scaled,
+                                    format!("公式已缩放至 {:.0}%", scale * 100.0),
+                                ));
+                            }
+                            let origin_x =
+                                ((width_f - raw_w * scale) / 2.0).max(params.left_margin);
+                            let baseline = y + font.ascent(fsize);
+                            raster::render_formula(
+                                &layout,
+                                raster::Placement {
+                                    origin_x,
+                                    baseline_y: baseline,
+                                    font_size: fsize,
+                                    scale,
+                                },
+                                font,
+                                &math_ctx,
+                                &mut math_mask,
+                                width,
+                                height,
+                                &f.source,
+                                Some(f.span),
+                                &mut warnings,
+                            );
+                            line_advance = line_advance.max(formula_line_advance(
+                                raw_h,
+                                scale,
+                                line_spacing,
+                                params.font_size,
+                            ));
+                        }
+                        atom_idx += 1;
+                        i += f.source_chars.max(1);
+                        break;
+                    }
+
+                    if line_has_content && x + raw_w > width_f - params.right_margin {
+                        break;
+                    }
+                    let avail_w = (width_f - params.right_margin - x).max(1.0);
+                    let avail_h = (height_f - y - params.bottom_margin - params.font_size).max(1.0);
+                    let scale = (avail_w / raw_w.max(1.0))
+                        .min(avail_h / raw_h.max(1.0))
+                        .min(1.0);
+                    if scale < 0.5 {
+                        warnings.push(MathWarning::new(
+                            Some(f.span),
+                            &f.source,
+                            crate::core::math::MathWarningKind::Scaled,
+                            "行内公式超出可用区域，已回退原文".to_string(),
+                        ));
+                        place_raw_text(
+                            params,
+                            font,
+                            rng,
+                            &f.raw,
+                            &mut x,
+                            y,
+                            &mut mask,
+                            width,
+                            height,
+                            &normal_line,
+                            &normal_word,
+                            &normal_font,
+                            &normal_strike,
+                        );
+                    } else {
+                        if scale < 0.999 {
+                            warnings.push(MathWarning::new(
+                                Some(f.span),
+                                &f.source,
+                                crate::core::math::MathWarningKind::Scaled,
+                                format!("公式已缩放至 {:.0}%", scale * 100.0),
+                            ));
+                        }
+                        let baseline = y + font.ascent(fsize);
+                        raster::render_formula(
+                            &layout,
+                            raster::Placement {
+                                origin_x: x,
+                                baseline_y: baseline,
+                                font_size: fsize,
+                                scale,
+                            },
+                            font,
+                            &math_ctx,
+                            &mut math_mask,
+                            width,
+                            height,
+                            &f.source,
+                            Some(f.span),
+                            &mut warnings,
+                        );
+                        x += raw_w * scale + params.word_spacing;
+                        line_advance = line_advance.max(formula_line_advance(
+                                raw_h,
+                                scale,
+                                line_spacing,
+                                params.font_size,
+                            ));
+                    }
+                    line_has_content = true;
+                    atom_idx += 1;
+                    i += f.source_chars.max(1);
+                }
+            }
+        }
+
+        if atom_idx == line_start_atom && atom_idx < scanned.atoms.len() {
+            // 防御：行首没有任何进展时强制消费一个 atom，避免死循环。
+            let len = atom_char_len(&scanned.atoms[atom_idx]);
+            atom_idx += 1;
+            i += len;
+        }
+        y += line_advance.max(line_spacing);
+    }
+
+    LayoutResult {
+        mask,
+        math_mask,
+        consumed: i,
+        warnings,
+    }
 }
 
 /// 行带分组：把行聚合 bool 数组按连续段分组，返回 [start, end) 列表。
@@ -483,6 +1069,8 @@ pub fn layout_paragraph_styled<'f>(
 ) -> Vec<StyledLine> {
 
     let width_f = width as f32;
+    // 段落画布高度由调用方按内容决定；这里不限制公式高度缩放。
+    let height_f = f32::INFINITY;
     let line_spacing = params.total_line_spacing();
     let end_chars = params.end_chars.as_str();
     let start_chars = params.start_chars.as_str();
@@ -490,8 +1078,10 @@ pub fn layout_paragraph_styled<'f>(
     let effective_runs = paragraph.effective_runs();
 
     struct ResolvedChar<'a> {
-        ch: char,
+        ch: Option<char>,
+        formula: Option<crate::core::math::scan::FormulaAtom>,
         font: &'a FontFace,
+        font_path: String,
         font_size: f32,
         style: PerturbStyle,
         word_spacing: f32,
@@ -503,6 +1093,7 @@ pub fn layout_paragraph_styled<'f>(
     }
 
     let mut resolved_chars: Vec<ResolvedChar> = Vec::new();
+    let mut math_warnings = Vec::new();
 
     for run in &effective_runs {
         let style = &run.style;
@@ -582,10 +1173,19 @@ pub fn layout_paragraph_styled<'f>(
             perturb_theta_sigma,
         );
 
-        for ch in run.text.chars() {
+        let scanned = crate::core::math::scan::scan(&run.text, params.math_enabled);
+        math_warnings.extend(scanned.warnings);
+        for atom in scanned.atoms {
+            let (ch, formula) = match atom {
+                crate::core::math::scan::Atom::Text(ch) => (Some(ch), None),
+                crate::core::math::scan::Atom::Newline => (Some('\n'), None),
+                crate::core::math::scan::Atom::Formula(f) => (None, Some(f)),
+            };
             resolved_chars.push(ResolvedChar {
                 ch,
+                formula,
                 font,
+                font_path: font_path.to_string(),
                 font_size,
                 style: perturb_style.clone(),
                 word_spacing,
@@ -620,26 +1220,279 @@ pub fn layout_paragraph_styled<'f>(
         strikeout_style: StrikeoutStyle,
     }
 
+    struct PlacedFormula<'a> {
+        layout: crate::core::math::formula::FormulaLayout,
+        origin_x: f32,
+        baseline_y: f32,
+        size: f32,
+        scale: f32,
+        width: f32,
+        line: usize,
+        display: bool,
+        style: PerturbStyle,
+        font: &'a FontFace,
+        source: String,
+        span: (usize, usize),
+    }
+
     let mut placed: Vec<Placed> = Vec::new();
+    let mut placed_formulas: Vec<PlacedFormula> = Vec::new();
     let mut line_x_ends: Vec<f32> = Vec::new();
     let mut line_ys: Vec<f32> = Vec::new();
+    let mut line_advances: Vec<f32> = Vec::new();
+    let mut display_lines: Vec<bool> = Vec::new();
     let mut i = 0;
     let mut y = line_spacing - params.font_size;
+    let mut math_ctx = MathContext::with_style(params.math_symbol_style);
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_text_char<'a, R: Rng>(
+        params: &HandwritingParams,
+        normal_strike: &Normal<f64>,
+        rng: &mut R,
+        sc: &ResolvedChar<'a>,
+        placed: &mut Vec<Placed<'a>>,
+        ch: char,
+        x: &mut f32,
+        y: f32,
+        line: usize,
+    ) {
+        let yj = if sc.line_spacing_sigma > 0.0 {
+            let dist = Normal::new(0.0, f64::from(sc.line_spacing_sigma)).unwrap();
+            y + dist.sample(rng) as f32
+        } else {
+            y
+        };
+
+        let mut size = sc.font_size;
+        if sc.font_size_sigma > 0.0 {
+            let dist = Normal::new(0.0, f64::from(sc.font_size_sigma)).unwrap();
+            size = (sc.font_size + dist.sample(rng) as f32).round().max(0.0);
+        }
+        let size = size.max(1.0);
+
+        let word_noise = if sc.word_spacing_sigma > 0.0 {
+            let dist = Normal::new(0.0, f64::from(sc.word_spacing_sigma)).unwrap();
+            dist.sample(rng) as f32
+        } else {
+            0.0
+        };
+
+        let mut is_miswrite = false;
+        let mut wrong_ch = ch;
+        let mut angle = 0.0;
+        if sc.miswrite_rate > 0.0 && rng.random_bool(f64::from(sc.miswrite_rate)) {
+            is_miswrite = true;
+            wrong_ch = get_wrong_char(ch, rng);
+            angle = normal_strike.sample(rng) as f32;
+        }
+
+        let offset = sc.font.glyph_width(wrong_ch, size);
+        let mut rewrite_x = 0.0;
+        let x_next = *x + sc.word_spacing + offset + word_noise;
+
+        if is_miswrite && params.miswrite_rewrite_mode == MiswriteMode::Rewrite {
+            rewrite_x = x_next;
+        }
+
+        placed.push(Placed {
+            ch: wrong_ch,
+            correct_ch: ch,
+            font: sc.font,
+            x: *x,
+            y: yj,
+            size,
+            line,
+            miswrite: is_miswrite,
+            angle,
+            rewrite_x,
+            style: sc.style.clone(),
+            strikeout_style: sc.miswrite_strikeout_style,
+        });
+
+        *x = x_next;
+
+        if is_miswrite && params.miswrite_rewrite_mode == MiswriteMode::Rewrite {
+            *x += sc.font.glyph_width(ch, size) + sc.word_spacing;
+        }
+    }
 
     while i < text_len {
         line_ys.push(y);
-        let mut x = params.left_margin + (if i == 0 { paragraph.first_line_indent } else { 0.0 });
+        line_advances.push(line_spacing);
+        display_lines.push(false);
+        let line_idx = line_ys.len() - 1;
+        let mut x = params.left_margin
+            + (if i == 0 {
+                paragraph.first_line_indent
+            } else {
+                0.0
+            });
         let line_start_i = i;
         while i < text_len {
             let sc = &resolved_chars[i];
-            let ch = sc.ch;
+            let Some(ch) = sc.ch else {
+                let f = sc.formula.as_ref().unwrap();
+                let fsize = sc.font_size;
+                let layout = match crate::core::math::formula::layout_formula(
+                    &f.source,
+                    f.display,
+                    sc.font,
+                    &sc.font_path,
+                    &mut math_ctx,
+                ) {
+                    Ok(layout) => layout,
+                    Err(mut warning) => {
+                        warning.span = warning.span.or(Some(f.span));
+                        math_warnings.push(warning);
+                        for raw_ch in f.raw.chars() {
+                            if raw_ch == '\n' {
+                                continue;
+                            }
+                            place_text_char(
+                                params,
+                                &normal_strike,
+                                rng,
+                                sc,
+                                &mut placed,
+                                raw_ch,
+                                &mut x,
+                                y,
+                                line_idx,
+                            );
+                        }
+                        i += f.source_chars.max(1);
+                        continue;
+                    }
+                };
+
+                let raw_w = layout.list.width as f32 * fsize;
+                let raw_h = (layout.list.height + layout.list.depth) as f32 * fsize;
+                let avail_w = (width_f - params.right_margin - x).max(1.0);
+                let avail_h = (height_f - y - params.bottom_margin - params.font_size).max(1.0);
+                let scale = if f.display {
+                    let w = (width_f - params.left_margin - params.right_margin).max(1.0);
+                    (w / raw_w.max(1.0)).min(avail_h / raw_h.max(1.0)).min(1.0)
+                } else {
+                    (avail_w / raw_w.max(1.0))
+                        .min(avail_h / raw_h.max(1.0))
+                        .min(1.0)
+                };
+
+                if f.display && i > line_start_i {
+                    break;
+                }
+
+                if scale < 0.5 {
+                    math_warnings.push(MathWarning::new(
+                        Some(f.span),
+                        &f.source,
+                        crate::core::math::MathWarningKind::Scaled,
+                        "公式超出可用区域，已回退原文".to_string(),
+                    ));
+                    for raw_ch in f.raw.chars() {
+                        if raw_ch == '\n' {
+                            continue;
+                        }
+                        place_text_char(
+                            params,
+                            &normal_strike,
+                            rng,
+                            sc,
+                            &mut placed,
+                            raw_ch,
+                            &mut x,
+                            y,
+                            line_idx,
+                        );
+                    }
+                    i += f.source_chars.max(1);
+                    continue;
+                }
+
+                if scale < 0.999 {
+                    math_warnings.push(MathWarning::new(
+                        Some(f.span),
+                        &f.source,
+                        crate::core::math::MathWarningKind::Scaled,
+                        format!("公式已缩放至 {:.0}%", scale * 100.0),
+                    ));
+                }
+
+                // 保持开关公式前后的主 RNG 序列一致。
+                if sc.line_spacing_sigma > 0.0 {
+                    let _ = Normal::new(0.0, f64::from(sc.line_spacing_sigma))
+                        .unwrap()
+                        .sample(rng);
+                }
+                if sc.font_size_sigma > 0.0 {
+                    let _ = Normal::new(0.0, f64::from(sc.font_size_sigma))
+                        .unwrap()
+                        .sample(rng);
+                }
+                if sc.word_spacing_sigma > 0.0 {
+                    let _ = Normal::new(0.0, f64::from(sc.word_spacing_sigma))
+                        .unwrap()
+                        .sample(rng);
+                }
+                if sc.miswrite_rate > 0.0 && rng.random_bool(f64::from(sc.miswrite_rate)) {
+                    let _ = normal_strike.sample(rng);
+                }
+
+                let origin_x = if f.display {
+                    ((width_f - raw_w * scale) / 2.0).max(params.left_margin)
+                } else {
+                    x
+                };
+                placed_formulas.push(PlacedFormula {
+                    layout,
+                    origin_x,
+                    baseline_y: y + sc.font.ascent(fsize),
+                    size: fsize,
+                    scale,
+                    width: raw_w * scale,
+                    line: line_idx,
+                    display: f.display,
+                    style: sc.style.clone(),
+                    font: sc.font,
+                    source: f.source.clone(),
+                    span: f.span,
+                });
+                if f.display {
+                    display_lines[line_idx] = true;
+                    line_advances[line_idx] =
+                        line_advances[line_idx].max(formula_line_advance(
+                            raw_h,
+                            scale,
+                            line_spacing,
+                            params.font_size,
+                        ));
+                } else {
+                    x += raw_w * scale + sc.word_spacing;
+                    line_advances[line_idx] =
+                        line_advances[line_idx].max(formula_line_advance(
+                            raw_h,
+                            scale,
+                            line_spacing,
+                            params.font_size,
+                        ));
+                }
+                i += f.source_chars.max(1);
+                if f.display {
+                    break;
+                }
+                continue;
+            };
+
             if ch == '\n' {
                 i += 1;
                 break;
             }
             // 换行规则：当前行必须至少放置了 1 个字符后，才允许根据边距或禁止字符换行，避免行首直接 break 导致死循环
             if i > line_start_i {
-                if x > width_f - params.right_margin - 2.0 * sc.font_size && start_chars.contains(ch) {
+                if x > width_f - params.right_margin - 2.0 * sc.font_size
+                    && start_chars.contains(ch)
+                {
                     break;
                 }
                 if x > width_f - params.right_margin - sc.font_size && !end_chars.contains(ch) {
@@ -647,86 +1500,51 @@ pub fn layout_paragraph_styled<'f>(
                 }
             }
 
-            let yj = if sc.line_spacing_sigma > 0.0 {
-                let dist = Normal::new(0.0, f64::from(sc.line_spacing_sigma)).unwrap();
-                y + dist.sample(rng) as f32
-            } else {
-                y
-            };
-
-            let mut size = sc.font_size;
-            if sc.font_size_sigma > 0.0 {
-                let dist = Normal::new(0.0, f64::from(sc.font_size_sigma)).unwrap();
-                size = (sc.font_size + dist.sample(rng) as f32).round().max(0.0);
-            }
-            let size = size.max(1.0);
-
-            let word_noise = if sc.word_spacing_sigma > 0.0 {
-                let dist = Normal::new(0.0, f64::from(sc.word_spacing_sigma)).unwrap();
-                dist.sample(rng) as f32
-            } else {
-                0.0
-            };
-
-            let mut is_miswrite = false;
-            let mut wrong_ch = ch;
-            let mut angle = 0.0;
-            if sc.miswrite_rate > 0.0 && rng.random_bool(f64::from(sc.miswrite_rate)) {
-                is_miswrite = true;
-                wrong_ch = get_wrong_char(ch, rng);
-                angle = normal_strike.sample(rng) as f32;
-            }
-
-            let offset = sc.font.glyph_width(wrong_ch, size);
-            let mut rewrite_x = 0.0;
-            let x_next = x + sc.word_spacing + offset + word_noise;
-
-            if is_miswrite && params.miswrite_rewrite_mode == MiswriteMode::Rewrite {
-                rewrite_x = x_next;
-            }
-
-            placed.push(Placed {
-                ch: wrong_ch,
-                correct_ch: ch,
-                font: sc.font,
-                x,
-                y: yj,
-                size,
-                line: line_ys.len() - 1,
-                miswrite: is_miswrite,
-                angle,
-                rewrite_x,
-                style: sc.style.clone(),
-                strikeout_style: sc.miswrite_strikeout_style,
-            });
-
-            x = x_next;
+            place_text_char(
+                params,
+                &normal_strike,
+                rng,
+                sc,
+                &mut placed,
+                ch,
+                &mut x,
+                y,
+                line_idx,
+            );
             i += 1;
-
-            if is_miswrite && params.miswrite_rewrite_mode == MiswriteMode::Rewrite {
-                x += sc.font.glyph_width(ch, size) + sc.word_spacing;
-            }
         }
         if i == line_start_i {
             i += 1;
         }
         line_x_ends.push(x);
-        y += line_spacing;
+        y += line_advances[line_idx].max(line_spacing);
     }
 
     if line_ys.is_empty() {
         return Vec::new();
     }
 
-    // 右对齐：按每行逻辑宽度平移到右边距
+    // 右对齐：按每行逻辑宽度平移到右边距；独立公式始终居中，不参与右移。
     let shifts: Option<Vec<f32>> = if paragraph.align == Align::Right {
         let right_x = width_f - params.right_margin;
-        Some(line_x_ends.iter().map(|xe| right_x - xe).collect())
+        Some(
+            line_x_ends
+                .iter()
+                .enumerate()
+                .map(|(li, xe)| {
+                    if display_lines.get(li).copied().unwrap_or(false) {
+                        0.0
+                    } else {
+                        right_x - xe
+                    }
+                })
+                .collect(),
+        )
     } else {
         None
     };
 
-    // 居中：按行计算中心偏移
+    // 居中：按行计算中心偏移；独立公式已居中，不再二次平移。
     let center_shifts: Option<Vec<f32>> = if paragraph.align == Align::Center {
         let mut min_x = vec![f32::MAX; line_ys.len()];
         let mut max_x = vec![f32::MIN; line_ys.len()];
@@ -740,10 +1558,14 @@ pub fn layout_paragraph_styled<'f>(
             }
             max_x[item.line] = max_x[item.line].max(right_w);
         }
+        for item in &placed_formulas {
+            min_x[item.line] = min_x[item.line].min(item.origin_x);
+            max_x[item.line] = max_x[item.line].max(item.origin_x + item.width);
+        }
         Some(
             (0..line_ys.len())
                 .map(|li| {
-                    if min_x[li] > max_x[li] {
+                    if display_lines.get(li).copied().unwrap_or(false) || min_x[li] > max_x[li] {
                         0.0
                     } else {
                         (width_f - (max_x[li] - min_x[li])) / 2.0 - min_x[li]
@@ -765,8 +1587,15 @@ pub fn layout_paragraph_styled<'f>(
             unique_styles.push(item.style.clone());
         }
     }
+    for item in &placed_formulas {
+        if !unique_styles.iter().any(|s| s.matches(&item.style)) {
+            unique_styles.push(item.style.clone());
+        }
+    }
 
     let mut style_masks: Vec<Vec<bool>> = vec![vec![false; width * canvas_h]; unique_styles.len()];
+    let mut math_style_masks: Vec<Vec<bool>> =
+        vec![vec![false; width * canvas_h]; unique_styles.len()];
 
     for item in &placed {
         let shift = match (&shifts, &center_shifts) {
@@ -783,8 +1612,15 @@ pub fn layout_paragraph_styled<'f>(
             .unwrap();
         let target_mask = &mut style_masks[style_idx];
 
-        item.font
-            .rasterize(item.ch, item.size, dx, baseline_y, target_mask, width, canvas_h);
+        item.font.rasterize(
+            item.ch,
+            item.size,
+            dx,
+            baseline_y,
+            target_mask,
+            width,
+            canvas_h,
+        );
         if item.miswrite {
             draw_miswrite(
                 target_mask,
@@ -815,8 +1651,41 @@ pub fn layout_paragraph_styled<'f>(
         }
     }
 
+    for item in &placed_formulas {
+        let shift = if item.display {
+            0.0
+        } else {
+            match (&shifts, &center_shifts) {
+                (Some(s), _) => s[item.line],
+                (None, Some(c)) => c[item.line],
+                (None, None) => 0.0,
+            }
+        };
+        let style_idx = unique_styles
+            .iter()
+            .position(|s| s.matches(&item.style))
+            .unwrap();
+        crate::core::math::raster::render_formula(
+            &item.layout,
+            crate::core::math::raster::Placement {
+                origin_x: item.origin_x + shift,
+                baseline_y: item.baseline_y,
+                font_size: item.size,
+                scale: item.scale,
+            },
+            item.font,
+            &math_ctx,
+            &mut math_style_masks[style_idx],
+            width,
+            canvas_h,
+            &item.source,
+            Some(item.span),
+            &mut math_warnings,
+        );
+    }
+
     let mut combined_mask = vec![false; width * canvas_h];
-    for s_mask in &style_masks {
+    for s_mask in style_masks.iter().chain(math_style_masks.iter()) {
         for (idx, &b) in s_mask.iter().enumerate() {
             if b {
                 combined_mask[idx] = true;
@@ -833,12 +1702,13 @@ pub fn layout_paragraph_styled<'f>(
     let off_max = 0.8 * line_spacing;
     let mut lines: Vec<StyledLine> = Vec::new();
 
-    for &yk in &line_ys {
-        if bi < bands.len() && (bands[bi].0 as f32) < yk + line_spacing / 2.0 {
+    for (li, &yk) in line_ys.iter().enumerate() {
+        let adv = line_advances.get(li).copied().unwrap_or(line_spacing);
+        if bi < bands.len() && (bands[bi].0 as f32) < yk + adv / 2.0 {
             let s0 = bands[bi].0;
             let mut e = bands[bi].1;
             bi += 1;
-            while bi < bands.len() && (bands[bi].0 as f32) < yk + line_spacing / 2.0 {
+            while bi < bands.len() && (bands[bi].0 as f32) < yk + adv / 2.0 {
                 e = bands[bi].1;
                 bi += 1;
             }
@@ -846,12 +1716,21 @@ pub fn layout_paragraph_styled<'f>(
             let off = ((s0 as f32 - yk).max(off_min)).min(off_max);
 
             let mut line_layers: Vec<StyledLayer> = Vec::new();
-            for (style, s_mask) in unique_styles.iter().zip(style_masks.iter()) {
-                let slice = s_mask[s0 * width..e * width].to_vec();
+            for (idx, style) in unique_styles.iter().enumerate() {
+                let slice = style_masks[idx][s0 * width..e * width].to_vec();
                 if slice.iter().any(|&b| b) {
                     line_layers.push(StyledLayer {
                         style: style.clone(),
+                        kind: LayerKind::Text,
                         mask: slice,
+                    });
+                }
+                let math_slice = math_style_masks[idx][s0 * width..e * width].to_vec();
+                if math_slice.iter().any(|&b| b) {
+                    line_layers.push(StyledLayer {
+                        style: style.clone(),
+                        kind: LayerKind::Math,
+                        mask: math_slice,
                     });
                 }
             }
@@ -859,15 +1738,31 @@ pub fn layout_paragraph_styled<'f>(
             lines.push(StyledLine {
                 mask: Some(comb_slice),
                 offset: off,
+                advance: adv,
+                warnings: Vec::new(),
                 layers: line_layers,
             });
         } else {
             lines.push(StyledLine {
                 mask: None,
                 offset: 0.0,
+                advance: adv,
+                warnings: Vec::new(),
                 layers: Vec::new(),
             });
         }
+    }
+
+    if let Some(first) = lines.first_mut() {
+        first.warnings = math_warnings;
+    } else if !math_warnings.is_empty() {
+        lines.push(StyledLine {
+            mask: None,
+            offset: 0.0,
+            advance: line_spacing,
+            warnings: math_warnings,
+            layers: Vec::new(),
+        });
     }
     lines
 }
@@ -910,6 +1805,8 @@ pub fn layout_paragraphs_styled<'f>(
             lines.push(StyledLine {
                 mask: None,
                 offset: 0.0,
+                advance: line_spacing,
+                warnings: Vec::new(),
                 layers: Vec::new(),
             });
         }
@@ -918,28 +1815,34 @@ pub fn layout_paragraphs_styled<'f>(
 
     let mut pages: Vec<StyledPage> = Vec::new();
     let mut current_layers: Vec<StyledLayer> = Vec::new();
+    let mut current_warnings: Vec<MathWarning> = Vec::new();
     let mut page_has_ink = false;
     let mut draw_y = params.top_margin + lead;
 
     for line in all_lines {
-        if draw_y > limit && page_has_ink {
+        let advance = line.advance.max(line_spacing);
+        // 用行推进量判断底部：无公式时 advance == line_spacing，语义与原实现一致。
+        if page_has_ink && draw_y + advance - line_spacing > limit {
             pages.push(StyledPage {
                 layers: std::mem::take(&mut current_layers),
+                warnings: std::mem::take(&mut current_warnings),
             });
             page_has_ink = false;
             draw_y = params.top_margin + lead;
         }
+        current_warnings.extend(line.warnings);
         if line.mask.is_some() {
             let row0 = (draw_y + line.offset).round() as isize;
             for line_layer in line.layers {
                 let layer_idx = if let Some(pos) = current_layers
                     .iter()
-                    .position(|l| l.style.matches(&line_layer.style))
+                    .position(|l| l.style.matches(&line_layer.style) && l.kind == line_layer.kind)
                 {
                     pos
                 } else {
                     current_layers.push(StyledLayer {
                         style: line_layer.style.clone(),
+                        kind: line_layer.kind,
                         mask: vec![false; width * height],
                     });
                     current_layers.len() - 1
@@ -961,12 +1864,13 @@ pub fn layout_paragraphs_styled<'f>(
                 }
             }
         }
-        draw_y += line_spacing;
+        draw_y += advance;
     }
 
     if page_has_ink || pages.is_empty() {
         pages.push(StyledPage {
             layers: current_layers,
+            warnings: current_warnings,
         });
     }
     pages
@@ -1687,11 +2591,129 @@ mod tests {
 
         // 测试段落排版在极小宽度（8px，远小于 40px 字号）下能正常终止且不卡死
         let pages = layout_paragraphs_styled(&p, &font, None, &mut rng, &paragraphs, 8, 32);
-        assert!(!pages.is_empty(), "极窄宽度应正常完成排版返回页面，不发生死循环");
+        assert!(
+            !pages.is_empty(),
+            "极窄宽度应正常完成排版返回页面，不发生死循环"
+        );
 
         // 测试文本排版在极小宽度（8px）下也能正常终止
-        let res = layout_text(&p, &font, &mut rng, "极窄宽度防止死循环测试", 0, 8, 32, true);
+        let res = layout_text(
+            &p,
+            &font,
+            &mut rng,
+            "极窄宽度防止死循环测试",
+            0,
+            8,
+            32,
+            true,
+        );
         assert!(res.consumed > 0, "文本排版在极窄宽度下应推进消费字符");
     }
-}
 
+    fn embedded_katex_font() -> FontFace {
+        let bytes = ratex_katex_fonts::ttf_bytes("KaTeX_Main-Regular.ttf")
+            .expect("内置 KaTeX 字体缺失")
+            .into_owned();
+        FontFace::from_bytes(bytes, 36.0).expect("字体解析失败")
+    }
+
+    fn math_params(text: &str) -> HandwritingParams {
+        HandwritingParams {
+            text: text.to_string(),
+            font_path: "embedded-katex".into(),
+            math_enabled: true,
+            ..HandwritingParams::default()
+        }
+    }
+
+    #[test]
+    fn inline_formula_writes_math_mask() {
+        let font = embedded_katex_font();
+        let p = math_params("a $x^2$ b");
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let res = layout_text(&p, &font, &mut rng, &p.text, 0, 600, 400, false);
+        assert!(res.math_mask.iter().any(|&b| b), "公式应产生掩码墨迹");
+        assert!(res.warnings.is_empty(), "合法公式不应产生警告");
+        assert!(res.mask.iter().any(|&b| b), "普通文字应产生掩码墨迹");
+    }
+
+    #[test]
+    fn no_formula_fast_path_is_pixel_identical() {
+        let font = embedded_katex_font();
+        let text = "abc";
+        let with_math = math_params(text);
+        let mut without_math = with_math.clone();
+        without_math.math_enabled = false;
+
+        let mut rng_a = rand::rngs::StdRng::seed_from_u64(11);
+        let mut rng_b = rand::rngs::StdRng::seed_from_u64(11);
+        let a = layout_text(&with_math, &font, &mut rng_a, text, 0, 400, 200, false);
+        let b = layout_text(&without_math, &font, &mut rng_b, text, 0, 400, 200, false);
+        assert_eq!(a.mask, b.mask);
+        assert_eq!(a.consumed, b.consumed);
+        assert!(a.math_mask.is_empty());
+    }
+
+    #[test]
+    fn invalid_formula_falls_back_to_text() {
+        let font = embedded_katex_font();
+        let p = math_params(r"a $\frac{1}{$ b");
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let res = layout_text(&p, &font, &mut rng, &p.text, 0, 600, 400, false);
+        assert!(res
+            .warnings
+            .iter()
+            .any(|w| w.kind == crate::core::math::MathWarningKind::Parse));
+        assert!(res.mask.iter().any(|&b| b), "回退原文应有墨迹");
+        assert_eq!(res.consumed, p.text.chars().count());
+    }
+
+    #[test]
+    fn paragraph_formula_lives_in_math_layer() {
+        let font = embedded_katex_font();
+        let p = math_params("");
+        let paragraph = Paragraph {
+            text: "a $x^2$ b".into(),
+            align: Align::Left,
+            first_line_indent: 0.0,
+            font_family: None,
+            runs: Vec::new(),
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let lines = layout_paragraph_styled(&p, &font, None, &mut rng, &paragraph, 600);
+        assert!(!lines.is_empty());
+        assert!(lines
+            .iter()
+            .flat_map(|l| l.layers.iter())
+            .any(|l| l.kind == LayerKind::Math && l.mask.iter().any(|&b| b)));
+        assert!(lines.iter().any(|l| l.warnings.is_empty()));
+    }
+
+    #[test]
+    fn display_formula_renders_on_own_line() {
+        let font = embedded_katex_font();
+        let p = math_params(r"a $$\frac{1}{2}$$ b");
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let res = layout_text(&p, &font, &mut rng, &p.text, 0, 600, 400, false);
+        assert!(res.math_mask.iter().any(|&b| b), "独立公式应产生墨迹");
+        assert!(res.mask.iter().any(|&b| b), "前后文字应产生墨迹");
+        assert!(res.warnings.is_empty());
+    }
+
+    #[test]
+    fn math_symbol_style_changes_output() {
+        let font = embedded_katex_font();
+        let mut regular = math_params(r"$\sum_{i=1}^{n} i$");
+        regular.math_symbol_style = crate::core::math::MathSymbolStyle::Regular;
+        let mut bold = regular.clone();
+        bold.math_symbol_style = crate::core::math::MathSymbolStyle::Bold;
+
+        let mut rng_a = rand::rngs::StdRng::seed_from_u64(7);
+        let mut rng_b = rand::rngs::StdRng::seed_from_u64(7);
+        let a = layout_text(&regular, &font, &mut rng_a, &regular.text, 0, 600, 400, false);
+        let b = layout_text(&bold, &font, &mut rng_b, &bold.text, 0, 600, 400, false);
+        assert!(a.math_mask.iter().any(|&v| v));
+        assert!(b.math_mask.iter().any(|&v| v));
+        assert_ne!(a.math_mask, b.math_mask, "不同符号风格应产生不同墨迹");
+    }
+}

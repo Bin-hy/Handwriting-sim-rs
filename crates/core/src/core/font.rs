@@ -36,9 +36,45 @@ impl FontFace {
     /// 从文件加载字体。
     pub fn load(path: &Path, size: f32) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("读取字体 {path:?} 失败：{e}"))?;
-        let font =
-            FontArc::try_from_vec(bytes).map_err(|e| format!("解析字体 {path:?} 失败：{e}"))?;
-        Ok(Self { font, size, glyph_cache: Mutex::new(HashMap::new()) })
+        Self::from_bytes(bytes, size).map_err(|e| format!("解析字体 {path:?} 失败：{e}"))
+    }
+
+    /// 从内存字节加载字体（内置 KaTeX 数学字体、测试字体用）。
+    pub fn from_bytes(bytes: Vec<u8>, size: f32) -> Result<Self, String> {
+        let font = FontArc::try_from_vec(bytes).map_err(|e| e.to_string())?;
+        Ok(Self {
+            font,
+            size,
+            glyph_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// 字体是否包含该字符（.notdef 视为缺失）。
+    pub fn has_glyph(&self, ch: char) -> bool {
+        self.font.glyph_id(ch).0 != 0
+    }
+
+    /// 字形在 em 单位下的 (advance, height, depth)。
+    ///
+    /// 用于把宿主字体的度量喂给 RaTeX 的缺字回退布局；
+    /// 返回值除以请求字号，因此与字号无关。
+    pub fn glyph_metrics(&self, ch: char, size: f32) -> Option<(f32, f32, f32)> {
+        let id = self.font.glyph_id(ch);
+        let outline = self.font.outline(id)?;
+        let glyph = Glyph {
+            id,
+            scale: PxScale::from(self.em_px(size.max(1.0))),
+            position: point(0.0, 0.0),
+        };
+        let scale_factor = self.font.as_scaled(glyph.scale).scale_factor();
+        let outlined = OutlinedGlyph::new(glyph, outline, scale_factor);
+        let bounds = outlined.px_bounds();
+        let em = size.max(1.0);
+        Some((
+            self.glyph_width(ch, em) / em,
+            (-bounds.min.y).max(0.0) / em,
+            bounds.max.y.max(0.0) / em,
+        ))
     }
 
     /// 字体颜色（用于日志/调试）。
@@ -226,5 +262,17 @@ mod tests {
         let mut mask = vec![false; w * h];
         face.rasterize('中', 36.0, 30.0, 60.0, &mut mask, w, h);
         assert!(mask.iter().any(|&b| b), "字形应产生前景像素");
+    }
+
+    #[test]
+    fn embedded_katex_font_covers_ascii_and_metrics() {
+        let bytes = ratex_katex_fonts::ttf_bytes("KaTeX_Main-Regular.ttf")
+            .expect("内置 KaTeX 字体缺失")
+            .into_owned();
+        let face = FontFace::from_bytes(bytes, 36.0).expect("内置 KaTeX 字体解析失败");
+        assert!(face.has_glyph('x'));
+        assert!(!face.has_glyph('\u{4e2d}'), "KaTeX Main 不应包含中文");
+        let (w, h, d) = face.glyph_metrics('x', 36.0).expect("x 应有度量");
+        assert!(w > 0.0 && h > 0.0 && d >= 0.0, "度量应为非负：{w},{h},{d}");
     }
 }

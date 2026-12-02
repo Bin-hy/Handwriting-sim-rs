@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use handwrite_sim::core::{doc_render, docx_io, engine, models, presets};
+use handwrite_sim::core::{doc_render, docx_io, engine, math, models, presets};
 use params::UiParams;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -41,6 +41,20 @@ struct PngPage {
     path: String,
     width: u32,
     height: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewResult {
+    pages: Vec<PngPage>,
+    warnings: Vec<math::MathWarning>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportResult {
+    files: Vec<String>,
+    warnings: Vec<math::MathWarning>,
 }
 
 #[derive(Serialize)]
@@ -111,12 +125,15 @@ fn render_preview(
     app: AppHandle,
     state: State<'_, AppState>,
     params: UiParams,
-) -> Result<Vec<PngPage>, String> {
+) -> Result<PreviewResult, String> {
     let _render_guard = RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hp = checked_params(&params)?;
     let seed = state.seed.fetch_add(1, Ordering::SeqCst) + 1;
     let t0 = std::time::Instant::now();
-    let mut pages = engine::render_all_pages_preview(&hp, seed).map_err(|e| e.to_string())?;
+    let engine::RenderOutput {
+        mut pages,
+        warnings,
+    } = engine::render_all_pages_preview_with_warnings(&hp, seed).map_err(|e| e.to_string())?;
     if params.bounds_visible {
         let color = models::parse_color(params.bounds_color.trim()).unwrap_or([76, 166, 166]);
         for page in pages.iter_mut() {
@@ -156,7 +173,10 @@ fn render_preview(
         t0.elapsed().as_secs_f64() * 1000.0,
         pages.len(),
     );
-    Ok(out)
+    Ok(PreviewResult {
+        pages: out,
+        warnings,
+    })
 }
 
 /// 全分辨率批量导出 PNG（0.png、1.png…）。目录由前端对话框选定后传入。
@@ -166,23 +186,37 @@ fn export_files(
     state: State<'_, AppState>,
     params: UiParams,
     dir: String,
-) -> Result<Vec<String>, String> {
+) -> Result<ExportResult, String> {
     let hp = checked_params(&params)?;
     let seed = state.seed.load(Ordering::SeqCst);
-    let files = engine::export(&hp, Path::new(dir.trim()), seed).map_err(|e| e.to_string())?;
-    Ok(files
-        .iter()
-        .map(|f| f.to_string_lossy().into_owned())
-        .collect())
+    let output = engine::export_with_warnings(&hp, Path::new(dir.trim()), seed)
+        .map_err(|e| e.to_string())?;
+    Ok(ExportResult {
+        files: output
+            .files
+            .iter()
+            .map(|f| f.to_string_lossy().into_owned())
+            .collect(),
+        warnings: output.warnings,
+    })
 }
 
 /// 导出 300 DPI 位图层 PDF。保存路径由前端对话框选定后传入。
 /// async（线程池执行）：导出耗时较长，同步执行会卡住 WebView 主线程。
 #[tauri::command(async)]
-fn export_pdf(state: State<'_, AppState>, params: UiParams, path: String) -> Result<(), String> {
+fn export_pdf(
+    state: State<'_, AppState>,
+    params: UiParams,
+    path: String,
+) -> Result<ExportResult, String> {
     let hp = checked_params(&params)?;
     let seed = state.seed.load(Ordering::SeqCst);
-    engine::export_pdf(&hp, Path::new(path.trim()), seed).map_err(|e| e.to_string())
+    let warnings = engine::export_pdf_with_warnings(&hp, Path::new(path.trim()), seed)
+        .map_err(|e| e.to_string())?;
+    Ok(ExportResult {
+        files: vec![path],
+        warnings,
+    })
 }
 
 /// 导入 docx：解析段落文本 + 对齐 + 首行缩进 + 富文本 Runs 与主字体名。

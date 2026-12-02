@@ -9,6 +9,7 @@ import { createDiscreteApi } from "naive-ui";
 import { useDebounceFn } from "@vueuse/core";
 import { api, assetUrl, dialogs } from "./api";
 import type {
+  RenderWarning,
   SystemFontItem,
   UiHandwritingRole,
   UiParams,
@@ -437,6 +438,10 @@ export const store = reactive({
   marginRight: 30,
   boundsVisible: false,
   boundsColor: "#4ca6a6",
+  /** 是否识别 LaTeX 公式 */
+  mathEnabled: true,
+  /** 数学符号字体风格索引 */
+  mathSymbolStyleIndex: 0,
   endChars: "，。",
   startChars: "",
 
@@ -511,7 +516,7 @@ export const store = reactive({
 
   // ---- 可恢复的错误（替代只在状态栏里报错）----
   errorBanner: "",
-  errorKind: "" as "" | "font" | "background" | "other",
+  errorKind: "" as "" | "font" | "background" | "math" | "other",
   errorSource: "" as "" | "render" | "export" | "preset",
 
   // ---- 关于与版本更新 ----
@@ -1031,6 +1036,8 @@ export function buildParams(): UiParams {
     miswriteModeIndex: store.miswriteModeIndex,
     miswriteStrikeoutStyleIndex: store.strikeoutStyleIndex,
     text,
+    mathEnabled: store.mathEnabled,
+    mathSymbolStyleIndex: store.mathSymbolStyleIndex,
     paragraphs: outParas,
     regions: store.regions.map((r) => ({ ...r })),
     // 深拷贝 points：不能把响应式引用直接递给 IPC（序列化时会读到 Vue proxy）
@@ -1061,28 +1068,46 @@ function classifyRenderError(message: string): "font" | "background" | "other" {
   return "other";
 }
 
+/** 把公式提示写进错误横幅；渲染/导出本身仍视为成功。 */
+function applyMathWarnings(
+  warnings: RenderWarning[] | undefined,
+  source: "render" | "export",
+): void {
+  if (!warnings || warnings.length === 0) return;
+  const first = warnings[0];
+  store.errorBanner =
+    warnings.length > 1 ? `${first.message}（共 ${warnings.length} 条公式提示）` : first.message;
+  store.errorKind = "math";
+  store.errorSource = source;
+}
+
 /** 立即重渲染（后台执行，UI 不阻塞；过期结果丢弃）。 */
 export async function doRender(): Promise<void> {
   const seq = ++renderSeq;
   store.rendering = true;
   store.status = "渲染中…";
   try {
-    const pages = await api.renderPreview(buildParams());
+    const result = await api.renderPreview(buildParams());
     if (seq !== renderSeq) return;
     const stamp = Date.now();
+    const pages = result.pages;
     store.previewPages = pages.map((p) => ({
       url: `${assetUrl(p.path)}?v=${stamp}`,
       width: p.width,
       height: p.height,
     }));
     if (store.pageIndex >= pages.length) store.pageIndex = 0;
-    store.status = `预览完成，共 ${pages.length} 页`;
     // 只清理「渲染产生」的错误：导出/预设错误不应被一次成功渲染顺手擦掉
     if (store.errorSource === "render") {
       store.errorBanner = "";
       store.errorKind = "";
       store.errorSource = "";
     }
+    applyMathWarnings(result.warnings, "render");
+    store.status =
+      result.warnings.length > 0
+        ? `预览完成，共 ${pages.length} 页（${result.warnings.length} 条公式提示）`
+        : `预览完成，共 ${pages.length} 页`;
   } catch (e) {
     if (seq !== renderSeq) return;
     const message = String(e);
@@ -1699,6 +1724,8 @@ export function applyPreset(
   store.marginRight = Math.round(num(p.marginRight, 30));
   store.boundsVisible = p.boundsVisible ?? false;
   store.boundsColor = normalizeHex(p.boundsColor || "#4ca6a6");
+  store.mathEnabled = p.mathEnabled ?? true;
+  store.mathSymbolStyleIndex = p.mathSymbolStyleIndex ?? 0;
   store.endChars = p.endChars ?? "，。";
   store.startChars = p.startChars ?? "";
   if (p.roles && p.roles.length > 0) {
@@ -1944,14 +1971,18 @@ export async function exportFiles(): Promise<void> {
   if (typeof dir !== "string") return;
   store.status = "导出中…";
   try {
-    const files = await api.exportFiles(buildParams(), dir);
-    store.status = `已导出 ${files.length} 个文件到 ${dir}`;
+    const result = await api.exportFiles(buildParams(), dir);
+    store.status =
+      result.warnings.length > 0
+        ? `已导出 ${result.files.length} 个文件到 ${dir}（${result.warnings.length} 条公式提示）`
+        : `已导出 ${result.files.length} 个文件到 ${dir}`;
     markExported();
     if (store.errorSource === "export") {
       store.errorBanner = "";
       store.errorKind = "";
       store.errorSource = "";
     }
+    applyMathWarnings(result.warnings, "export");
   } catch (e) {
     store.status = `导出失败：${e}`;
     store.errorBanner = `导出失败：${e}`;
@@ -1965,14 +1996,18 @@ export async function exportPdf(): Promise<void> {
   if (typeof path !== "string") return;
   store.status = "导出中…";
   try {
-    await api.exportPdf(buildParams(), path);
-    store.status = `PDF 已导出：${path}`;
+    const result = await api.exportPdf(buildParams(), path);
+    store.status =
+      result.warnings.length > 0
+        ? `PDF 已导出：${path}（${result.warnings.length} 条公式提示）`
+        : `PDF 已导出：${path}`;
     markExported();
     if (store.errorSource === "export") {
       store.errorBanner = "";
       store.errorKind = "";
       store.errorSource = "";
     }
+    applyMathWarnings(result.warnings, "export");
   } catch (e) {
     store.status = `导出 PDF 失败：${e}`;
     store.errorBanner = `导出 PDF 失败：${e}`;

@@ -256,6 +256,21 @@ function restartOnboarding(): void {
                   </ul>
                 </div>
               </div>
+
+              <div class="feature-section">
+                <div class="section-title">4. LaTeX 数学公式</div>
+                <div class="guide-text">
+                  在「③ 版式」中开启<strong>「识别 LaTeX 公式」</strong>（默认开启）后，可直接在正文、段落和框选区域里写公式：
+                  <ul class="guide-list">
+                    <li><code>$x^2$</code> 或 <code>\(x^2\)</code>：行内公式，与文字混排。</li>
+                    <li><code>$$\frac{1}{2}$$</code> 或 <code>\[\frac{1}{2}\]</code>：独占一行的展示公式。</li>
+                    <li>支持分式、上下标、根式、定界符、希腊字母、求和/积分、矩阵、align/multline、cases 及嵌套结构。</li>
+                    <li>需要输入字面美元符号时写 <code>\$</code>；未配对或解析失败的公式会按原文渲染并提示。</li>
+                    <li>公式中的数字/字母优先使用当前手写字体；数学符号使用内置手写符号字体，仍缺字时回退 KaTeX，缩放过小或公式异常时会给出提示。</li>
+                    <li>「符号风格」可切换内置手写符号的常规 / 倾斜 / 粗体 / 工整 / 随意 5 种风格。</li>
+                  </ul>
+                </div>
+              </div>
             </div>
           </NScrollbar>
         </NTabPane>

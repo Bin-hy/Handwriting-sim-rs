@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::math::MathSymbolStyle;
 use crate::core::shapes::ShapeSpec;
 
 /// 图形页码上限：引擎的总页数直接由「最大页码」决定，
@@ -496,6 +497,10 @@ pub fn parse_color(s: &str) -> Result<[u8; 3], ParamsError> {
     Ok([r, g, b])
 }
 
+fn default_math_enabled() -> bool {
+    true
+}
+
 /// 一次手写模拟的完整参数。
 ///
 /// 排版参数用 `f32` 而非整数：预览降采样时边距/字号会按比例缩放为浮点，
@@ -510,6 +515,12 @@ pub struct HandwritingParams {
     #[serde(default)]
     pub background_pages: Vec<String>,
     pub text: String,
+    /// 是否识别 `$...$` / `$$...$$` 等 LaTeX 公式（默认开启）。
+    #[serde(default = "default_math_enabled")]
+    pub math_enabled: bool,
+    /// 内置手写数学符号字体风格。
+    #[serde(default)]
+    pub math_symbol_style: MathSymbolStyle,
     /// 非空时启用段落渲染（分段对齐/缩进）。
     pub paragraphs: Vec<Paragraph>,
     /// 非空时在框选矩形内渲染区域文字（可与主文字并存）。
@@ -567,6 +578,8 @@ impl Default for HandwritingParams {
             background_path: String::new(),
             background_pages: Vec::new(),
             text: String::new(),
+            math_enabled: true,
+            math_symbol_style: MathSymbolStyle::Regular,
             paragraphs: Vec::new(),
             regions: Vec::new(),
             shapes: Vec::new(),
@@ -759,6 +772,15 @@ mod tests {
         assert_eq!(p.fill, [0, 0, 0]);
         assert_eq!(p.end_chars, "，。");
         assert!(p.roles.is_empty());
+        assert!(p.math_enabled);
+    }
+
+    #[test]
+    fn math_enabled_defaults_true_for_old_json() {
+        let mut value = serde_json::to_value(HandwritingParams::default()).unwrap();
+        value.as_object_mut().unwrap().remove("math_enabled");
+        let p: HandwritingParams = serde_json::from_value(value).unwrap();
+        assert!(p.math_enabled);
     }
 
     #[test]

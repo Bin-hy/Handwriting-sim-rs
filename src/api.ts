@@ -9,8 +9,9 @@ import type {
   DocxImportOutput,
   DocumentImportResult,
   DownloadProgressPayload,
-  PngPage,
+  ExportResult,
   PresetItem,
+  PreviewResult,
   SystemFontItem,
   UiParams,
   UpdateInfo,
@@ -20,11 +21,11 @@ import type {
 export const assetUrl = (path: string): string => convertFileSrc(path);
 
 export const api = {
-  renderPreview: (params: UiParams) => invoke<PngPage[]>("render_preview", { params }),
+  renderPreview: (params: UiParams) => invoke<PreviewResult>("render_preview", { params }),
   exportFiles: (params: UiParams, dir: string) =>
-    invoke<string[]>("export_files", { params, dir }),
+    invoke<ExportResult>("export_files", { params, dir }),
   exportPdf: (params: UiParams, path: string) =>
-    invoke<void>("export_pdf", { params, path }),
+    invoke<ExportResult>("export_pdf", { params, path }),
   /** 返回 DocxImportOutput（段落文本、对齐、首行缩进 em、富文本 Runs 与检测到的文档字体） */
   importDocx: (path: string, fontSize: number) =>
     invoke<DocxImportOutput>("import_docx", { path, fontSize }),

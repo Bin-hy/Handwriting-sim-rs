@@ -8,6 +8,7 @@ pub(crate) mod docx_tables;
 pub mod engine;
 pub mod font;
 pub mod layout;
+pub mod math;
 pub mod models;
 pub mod perturb;
 pub mod presets;

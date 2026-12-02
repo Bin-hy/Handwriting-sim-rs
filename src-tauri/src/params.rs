@@ -8,6 +8,7 @@
 //! 原 Slint 版 main.rs 中 collect_params 的段落/文本分支逻辑由前端实现
 //! （编辑器状态归前端所有）：单段且无格式 → 只填 `text`；否则填 `paragraphs`。
 
+use handwrite_sim::core::math::MathSymbolStyle;
 use handwrite_sim::core::models::{
     self, Align, HandwritingParams, HandwritingRole, MiswriteMode, Paragraph, StrikeoutStyle,
     TextRegion, TextRun, TextRunStyle,
@@ -407,6 +408,12 @@ pub struct UiParams {
     pub miswrite_strikeout_style_index: i32,
     /// 纯文本模式内容（paragraphs 为空时的回退路径）
     pub text: String,
+    /// 是否识别 `$...$` / `$$...$$` 等 LaTeX 公式
+    #[serde(default = "default_math_enabled")]
+    pub math_enabled: bool,
+    /// 0 常规 / 1 倾斜 / 2 粗体 / 3 工整 / 4 随意
+    #[serde(default)]
+    pub math_symbol_style_index: i32,
     pub paragraphs: Vec<UiParagraph>,
     pub regions: Vec<UiRegion>,
     #[serde(default)]
@@ -445,6 +452,8 @@ impl Default for UiParams {
             miswrite_mode_index: 0,
             miswrite_strikeout_style_index: 0,
             text: String::new(),
+            math_enabled: true,
+            math_symbol_style_index: 0,
             paragraphs: Vec::new(),
             regions: Vec::new(),
             shapes: Vec::new(),
@@ -455,6 +464,10 @@ impl Default for UiParams {
             bounds_color: "#4ca6a6".into(),
         }
     }
+}
+
+fn default_math_enabled() -> bool {
+    true
 }
 
 fn align_of(idx: i32) -> Align {
@@ -717,6 +730,8 @@ impl UiParams {
             background_pages,
             fill,
             text,
+            math_enabled: self.math_enabled,
+            math_symbol_style: MathSymbolStyle::from_index(self.math_symbol_style_index),
             roles,
             paragraphs,
             regions,
@@ -775,6 +790,8 @@ impl UiParams {
                 StrikeoutStyle::Cross => 3,
             },
             text: String::new(),
+            math_enabled: p.math_enabled,
+            math_symbol_style_index: p.math_symbol_style.index(),
             paragraphs: Vec::new(),
             regions: Vec::new(),
             shapes: p.shapes.iter().map(UiShape::from).collect(),
@@ -1176,6 +1193,18 @@ mod tests {
             ..shape
         };
         assert_eq!(serde_json::to_value(&follow).unwrap()["fill"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn math_symbol_style_roundtrip() {
+        let ui = UiParams {
+            math_symbol_style_index: 2,
+            ..UiParams::default()
+        };
+        let hp = ui.to_handwriting_params().unwrap();
+        assert_eq!(hp.math_symbol_style, MathSymbolStyle::Bold);
+        let back = UiParams::from_handwriting_params(&hp);
+        assert_eq!(back.math_symbol_style_index, 2);
     }
 }
 

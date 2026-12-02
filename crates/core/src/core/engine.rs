@@ -14,7 +14,8 @@ use rand::{rngs::StdRng, SeedableRng};
 
 use crate::core::font::FontFace;
 use crate::core::layout;
-use crate::core::models::{Align, HandwritingParams, ParamsError, Paragraph, TextRegion};
+use crate::core::math::MathWarning;
+use crate::core::models::{Align, HandwritingParams, Paragraph, ParamsError, TextRegion};
 use crate::core::perturb;
 use crate::core::shapes;
 
@@ -206,7 +207,23 @@ pub trait Engine {
     /// 渲染全部页。
     fn render_pages(&self, params: &HandwritingParams) -> Result<Vec<RgbaImage>, EngineError>;
     /// 导出全部页到目录，返回文件路径列表。
-    fn save_all(&self, params: &HandwritingParams, out_dir: &Path) -> Result<Vec<PathBuf>, EngineError>;
+    fn save_all(
+        &self,
+        params: &HandwritingParams,
+        out_dir: &Path,
+    ) -> Result<Vec<PathBuf>, EngineError>;
+}
+
+/// 渲染结果：页面图像 + 可恢复的公式提示。
+pub struct RenderOutput {
+    pub pages: Vec<RgbaImage>,
+    pub warnings: Vec<MathWarning>,
+}
+
+/// 文件导出结果：文件路径 + 可恢复的公式提示。
+pub struct FileOutput {
+    pub files: Vec<PathBuf>,
+    pub warnings: Vec<MathWarning>,
 }
 
 /// 默认引擎：纯 Rust 实现，seed 驱动，预览与导出同 seed 时逐像素一致。
@@ -672,11 +689,21 @@ impl DefaultEngine {
                 layout::layout_text(params, font, rng, &params.text, start, width, height, false);
             let no_progress = result.consumed <= start;
             start = result.consumed;
-            pages.push(layout::StyledPage {
-                layers: vec![layout::StyledLayer {
+            let mut layers = vec![layout::StyledLayer {
+                style: default_style.clone(),
+                kind: layout::LayerKind::Text,
+                mask: result.mask,
+            }];
+            if result.math_mask.iter().any(|&b| b) {
+                layers.push(layout::StyledLayer {
                     style: default_style.clone(),
-                    mask: result.mask,
-                }],
+                    kind: layout::LayerKind::Math,
+                    mask: result.math_mask,
+                });
+            }
+            pages.push(layout::StyledPage {
+                layers,
+                warnings: result.warnings,
             });
             if start >= total_chars {
                 break;
@@ -690,6 +717,9 @@ impl DefaultEngine {
     }
 }
 
+/// 公式图层独立随机源的盐值：与文字扰动隔离，避免改变文字随机序列。
+const MATH_RNG_SALT: u64 = 0x6d5a_56e9_2f0d_1b3a;
+
 /// 一个框选区域的预计算条目：局部参数、页面偏移/尺寸、单页掩码、目标页。
 struct RegionEntry {
     local_params: HandwritingParams,
@@ -698,6 +728,9 @@ struct RegionEntry {
     rw: usize,
     rh: usize,
     mask: Vec<bool>,
+    math_mask: Vec<bool>,
+    math_seed: u64,
+    warnings: Vec<MathWarning>,
     /// 目标渲染页索引（0 基）。
     target_page: usize,
 }
@@ -713,7 +746,7 @@ fn generate_pages_with(
     seed: u64,
     first_background: RgbImage,
     page_background: &dyn Fn(usize) -> Result<RgbImage, EngineError>,
-) -> Result<Vec<RgbaImage>, EngineError> {
+) -> Result<RenderOutput, EngineError> {
     let width = first_background.width() as usize;
     let height = first_background.height() as usize;
 
@@ -760,38 +793,53 @@ fn generate_pages_with(
         // 区域排版：仅排版在所属单页内（超出框选区域的内容直接截断不跨页延伸）。
         // 排版画布高度给足 4 倍盒高，避免"最后一行放不下被分到下一页"而被
         // next() 整行丢弃——越界墨迹最终仍由 to_combined_mask 裁剪到盒高。
-        let mask: Vec<bool> = if !rp.paragraphs.is_empty() {
-            let resolver = |p: &str| font_map.get(p).map(|f| f.as_ref());
-            layout::layout_paragraphs_styled(
-                &rp,
-                &font_r,
-                Some(&resolver),
-                rrand,
-                &rp.paragraphs,
-                rw,
-                rh.saturating_mul(4),
-            )
-            .into_iter()
-            .next()
-            .map(|p| p.to_combined_mask(rw, rh))
-            .unwrap_or_else(|| vec![false; rw * rh])
-        } else {
-            // 纯文本路径同样给足 4 倍盒高（与段落路径一致），避免换行后的
-            // 行因"放不下"被整行丢弃；超出盒高的墨迹由 truncate 裁剪回盒内
-            let result = layout::layout_text(
-                &rp,
-                &font_r,
-                rrand,
-                &region.text,
-                0,
-                rw,
-                rh.saturating_mul(4),
-                true,
-            );
-            let mut mask = result.mask;
-            mask.truncate(rw * rh);
-            mask
-        };
+        let (mask, math_mask, warnings): (Vec<bool>, Vec<bool>, Vec<MathWarning>) =
+            if !rp.paragraphs.is_empty() {
+                let resolver = |p: &str| font_map.get(p).map(|f| f.as_ref());
+                let page = layout::layout_paragraphs_styled(
+                    &rp,
+                    &font_r,
+                    Some(&resolver),
+                    rrand,
+                    &rp.paragraphs,
+                    rw,
+                    rh.saturating_mul(4),
+                )
+                .into_iter()
+                .next();
+                let warnings = page
+                    .as_ref()
+                    .map(|p| p.warnings.clone())
+                    .unwrap_or_default();
+                let (mut text, mut math) = match page {
+                    Some(page) => (
+                        page.to_combined_mask_for(layout::LayerKind::Text, rw, rh),
+                        page.to_combined_mask_for(layout::LayerKind::Math, rw, rh),
+                    ),
+                    None => (vec![false; rw * rh], vec![false; rw * rh]),
+                };
+                text.truncate(rw * rh);
+                math.truncate(rw * rh);
+                (text, math, warnings)
+            } else {
+                // 纯文本路径同样给足 4 倍盒高（与段落路径一致），避免换行后的
+                // 行因"放不下"被整行丢弃；超出盒高的墨迹由 truncate 裁剪回盒内
+                let result = layout::layout_text(
+                    &rp,
+                    &font_r,
+                    rrand,
+                    &region.text,
+                    0,
+                    rw,
+                    rh.saturating_mul(4),
+                    true,
+                );
+                let mut mask = result.mask;
+                mask.truncate(rw * rh);
+                let mut math_mask = result.math_mask;
+                math_mask.truncate(rw * rh);
+                (mask, math_mask, result.warnings)
+            };
         entries.push(RegionEntry {
             local_params: rp,
             ox,
@@ -799,6 +847,9 @@ fn generate_pages_with(
             rw,
             rh,
             mask,
+            math_mask,
+            math_seed: DefaultEngine::region_seed(seed, index) ^ MATH_RNG_SALT,
+            warnings,
             target_page: region.page.max(1) as usize - 1,
         });
     }
@@ -829,6 +880,14 @@ fn generate_pages_with(
         });
     }
 
+    let mut warnings: Vec<MathWarning> = Vec::new();
+    for page in &main_pages {
+        warnings.extend(page.warnings.clone());
+    }
+    for entry in &entries {
+        warnings.extend(entry.warnings.clone());
+    }
+
     let perturb_rng = &mut StdRng::seed_from_u64(DefaultEngine::perturb_seed(seed));
     let mut out: Vec<RgbaImage> = Vec::with_capacity(n_pages);
     for page_index in 0..n_pages {
@@ -851,11 +910,40 @@ fn generate_pages_with(
                 width,
                 height,
             );
+            if e.math_mask.iter().any(|&b| b) {
+                let mut math_rng = StdRng::seed_from_u64(e.math_seed);
+                perturb::perturb_region_into(
+                    &e.math_mask,
+                    e.rw,
+                    e.rh,
+                    &e.local_params,
+                    &mut math_rng,
+                    e.ox,
+                    e.oy,
+                    &mut canvas,
+                    width,
+                    height,
+                );
+            }
         }
-        // 主文字后合成：以当前画布为底（含区域墨迹），分层扰动/打印写入
+        // 主文字后合成：以当前画布为底（含区域墨迹），分层扰动/打印写入。
+        // 公式层用独立 RNG，文字层继续沿用 perturb_rng，保证文字随机序列不变。
         if page_index < main_pages.len() {
+            let mut math_rng = StdRng::seed_from_u64(seed ^ MATH_RNG_SALT ^ page_index as u64);
             for layer in &main_pages[page_index].layers {
-                if layer.mask.iter().any(|&b| b) {
+                if !layer.mask.iter().any(|&b| b) {
+                    continue;
+                }
+                if layer.kind == layout::LayerKind::Math {
+                    perturb::perturb_styled_layer_into(
+                        &layer.mask,
+                        width,
+                        height,
+                        &layer.style,
+                        &mut math_rng,
+                        &mut canvas,
+                    );
+                } else {
                     perturb::perturb_styled_layer_into(
                         &layer.mask,
                         width,
@@ -927,15 +1015,119 @@ fn generate_pages_with(
         }
         out.push(rgba_from_rgb(&canvas, width, height));
     }
-    Ok(out)
+    Ok(RenderOutput {
+        pages: out,
+        warnings,
+    })
 }
 
+impl DefaultEngine {
+    /// 全分辨率渲染并返回公式警告（GUI 导出用）。
+    pub fn render_pages_with_warnings(
+        &self,
+        params: &HandwritingParams,
+    ) -> Result<RenderOutput, EngineError> {
+        let t0 = std::time::Instant::now();
+        params.validate_with(false)?;
+        let has_content = has_renderable_content(params);
+        let font = load_font_if_needed(params, has_content)?;
+        let background = Self::load_background(&params.background_path)?;
+        dbg_log(
+            &format!(
+                "字体+背景加载完成（背景 {}x{}）",
+                background.width(),
+                background.height()
+            ),
+            t0.elapsed().as_millis(),
+        );
+        let first_w = background.width();
+        let first_h = background.height();
+        let bg_for_closure = background.clone();
+        let page_background = move |index: usize| -> Result<RgbImage, EngineError> {
+            if index == 0 {
+                return Ok(bg_for_closure.clone());
+            }
+            let path = Self::background_page_path(params, index);
+            let img = Self::load_background(&path)?;
+            Ok(Self::resize_to_size(img, first_w, first_h))
+        };
+        let output = generate_pages_with(
+            params,
+            font.as_ref(),
+            self.seed,
+            background,
+            &page_background,
+        )?;
+        dbg_log(
+            &format!("全部 {} 页渲染完成", output.pages.len()),
+            t0.elapsed().as_millis(),
+        );
+        Ok(output)
+    }
+
+    /// 导出全部页到目录并返回公式警告。
+    pub fn save_all_with_warnings(
+        &self,
+        params: &HandwritingParams,
+        out_dir: &Path,
+    ) -> Result<FileOutput, EngineError> {
+        std::fs::create_dir_all(out_dir)?;
+        let output = self.render_pages_with_warnings(params)?;
+        let pages = output.pages;
+        let mut files: Vec<Option<PathBuf>> = vec![None; pages.len()];
+        let out_dir = out_dir.to_path_buf();
+        let mut first_err: Option<EngineError> = None;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = pages
+                .into_iter()
+                .enumerate()
+                .map(|(index, page)| {
+                    let out_dir = &out_dir;
+                    s.spawn(move || {
+                        let path = out_dir.join(format!("{index}.png"));
+                        page.save(&path)
+                            .map_err(|e| EngineError::Image(format!("保存 {path:?} 失败：{e}")))?;
+                        Ok::<PathBuf, EngineError>(path)
+                    })
+                })
+                .collect();
+            for (index, handle) in handles.into_iter().enumerate() {
+                let result = match handle.join() {
+                    Ok(result) => result,
+                    Err(_) => Err(EngineError::Image(format!(
+                        "保存 {index}.png 失败：线程异常"
+                    ))),
+                };
+                match result {
+                    Ok(path) => files[index] = Some(path),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        let files = files.into_iter().map(|p| p.unwrap()).collect::<Vec<_>>();
+        if files.is_empty() {
+            return Err(EngineError::Image("未生成任何图片".into()));
+        }
+        Ok(FileOutput {
+            files,
+            warnings: output.warnings,
+        })
+    }
+}
 
 impl Engine for DefaultEngine {
     fn render_preview(&self, params: &HandwritingParams) -> Result<RgbaImage, EngineError> {
         params.validate_with(false)?;
-        let pages = preview_pages_impl(self.seed, params)?;
-        pages
+        let output = preview_pages_impl(self.seed, params)?;
+        output
+            .pages
             .into_iter()
             .next()
             .ok_or_else(|| EngineError::Image("未生成任何页面".into()))
@@ -962,9 +1154,13 @@ impl Engine for DefaultEngine {
             let img = Self::load_background(&path)?;
             Ok(Self::resize_to_size(img, first_w, first_h))
         };
-        let pages = generate_pages_with(params, font.as_ref(), self.seed, background, &page_background)?;
-        dbg_log(&format!("全部 {} 页渲染完成", pages.len()), t0.elapsed().as_millis());
-        Ok(pages)
+        let output =
+            generate_pages_with(params, font.as_ref(), self.seed, background, &page_background)?;
+        dbg_log(
+            &format!("全部 {} 页渲染完成", output.pages.len()),
+            t0.elapsed().as_millis(),
+        );
+        Ok(output.pages)
     }
 
     fn save_all(&self, params: &HandwritingParams, out_dir: &Path) -> Result<Vec<PathBuf>, EngineError> {
@@ -1037,7 +1233,7 @@ fn load_font_if_needed(
 }
 
 /// 预览全页实现：降采样背景 + 等比缩放参数后走统一生成器。
-fn preview_pages_impl(seed: u64, params: &HandwritingParams) -> Result<Vec<RgbaImage>, EngineError> {
+fn preview_pages_impl(seed: u64, params: &HandwritingParams) -> Result<RenderOutput, EngineError> {
     let t0 = std::time::Instant::now();
     params.validate_with(false)?;
     dbg_log(
@@ -1066,9 +1262,13 @@ fn preview_pages_impl(seed: u64, params: &HandwritingParams) -> Result<Vec<RgbaI
         let img = DefaultEngine::load_background(&path)?;
         Ok(DefaultEngine::resize_to_size(img, first_w, first_h))
     };
-    let pages = generate_pages_with(&scaled, font.as_ref(), seed, background, &page_background)?;
-    dbg_log(&format!("预览渲染完成（共 {} 页）", pages.len()), t0.elapsed().as_millis());
-    Ok(pages)
+    let output =
+        generate_pages_with(&scaled, font.as_ref(), seed, background, &page_background)?;
+    dbg_log(
+        &format!("预览渲染完成（共 {} 页）", output.pages.len()),
+        t0.elapsed().as_millis(),
+    );
+    Ok(output)
 }
 
 /// 把 RGB 缓冲包装为 RGBA 图像（前景不透明）。
@@ -1087,8 +1287,21 @@ pub fn render_preview(params: &HandwritingParams, seed: u64) -> Result<RgbaImage
 }
 
 /// 便捷入口：导出到目录（供 CLI 调用）。
-pub fn export(params: &HandwritingParams, out_dir: &Path, seed: u64) -> Result<Vec<PathBuf>, EngineError> {
+pub fn export(
+    params: &HandwritingParams,
+    out_dir: &Path,
+    seed: u64,
+) -> Result<Vec<PathBuf>, EngineError> {
     DefaultEngine::new(seed).save_all(params, out_dir)
+}
+
+/// 便捷入口：导出到目录并返回公式警告。
+pub fn export_with_warnings(
+    params: &HandwritingParams,
+    out_dir: &Path,
+    seed: u64,
+) -> Result<FileOutput, EngineError> {
+    DefaultEngine::new(seed).save_all_with_warnings(params, out_dir)
 }
 
 /// 便捷入口：预览全部页（与 `render_preview` 同降采样路径，供 GUI 翻页显示）。
@@ -1096,19 +1309,37 @@ pub fn render_all_pages_preview(
     params: &HandwritingParams,
     seed: u64,
 ) -> Result<Vec<RgbaImage>, EngineError> {
+    preview_pages_impl(seed, params).map(|output| output.pages)
+}
+
+/// 便捷入口：预览全部页并返回公式警告。
+pub fn render_all_pages_preview_with_warnings(
+    params: &HandwritingParams,
+    seed: u64,
+) -> Result<RenderOutput, EngineError> {
     preview_pages_impl(seed, params)
+}
+
+/// 便捷入口：全分辨率渲染并返回公式警告。
+pub fn render_pages_with_warnings(
+    params: &HandwritingParams,
+    seed: u64,
+) -> Result<RenderOutput, EngineError> {
+    DefaultEngine::new(seed).render_pages_with_warnings(params)
 }
 
 /// 便捷入口：导出 PDF（位图层方案，300 DPI）。
 ///
 /// 复用 `render_pages` 全分辨率渲染，逐页嵌入位图；
 /// 页物理尺寸 = 像素 @ 300 DPI（A4 扫描背景 2480×3508 → 恰好 A4 页）。
-pub fn export_pdf(
+pub fn export_pdf_with_warnings(
     params: &HandwritingParams,
     out_path: &Path,
     seed: u64,
-) -> Result<(), EngineError> {
-    let pages = DefaultEngine::new(seed).render_pages(params)?;
+) -> Result<Vec<MathWarning>, EngineError> {
+    let output = DefaultEngine::new(seed).render_pages_with_warnings(params)?;
+    let math_warnings = output.warnings;
+    let pages = output.pages;
     let mut doc = printpdf::PdfDocument::new("handwrite-sim");
     let mut pdf_pages = Vec::with_capacity(pages.len());
     for page in pages {
@@ -1130,7 +1361,7 @@ pub fn export_pdf(
         ));
     }
     doc.with_pages(pdf_pages);
-    let mut warnings = Vec::new();
+    let mut pdf_warnings = Vec::new();
 
     // 配置 PDF 保存选项：
     // 1. 禁用图片最大尺寸限制（默认 2MB），防止大图被 printpdf 内部的最近邻算法强行降采样导致画质严重受损（产生大量锯齿）
@@ -1146,7 +1377,7 @@ pub fn export_pdf(
         ..Default::default()
     };
 
-    let bytes = doc.save(&save_options, &mut warnings);
+    let bytes = doc.save(&save_options, &mut pdf_warnings);
 
     // 启用 PDF 图像插值滤波（抗锯齿），防止 PDF 阅读器中出现严重的像素锯齿
     let mut lopdf_doc = lopdf::Document::load_mem(&bytes)
@@ -1162,10 +1393,20 @@ pub fn export_pdf(
         }
     }
 
-    lopdf_doc.save(out_path)
+    lopdf_doc
+        .save(out_path)
         .map_err(|e| EngineError::Pdf(format!("写入 PDF 文件失败：{e}")))?;
 
-    Ok(())
+    Ok(math_warnings)
+}
+
+/// 便捷入口：导出 PDF（忽略公式警告，供旧调用方使用）。
+pub fn export_pdf(
+    params: &HandwritingParams,
+    out_path: &Path,
+    seed: u64,
+) -> Result<(), EngineError> {
+    export_pdf_with_warnings(params, out_path, seed).map(|_| ())
 }
 
 /// 预览专用：边界提示叠加（对齐 Python 版 `workers._bounds_overlay`）。
@@ -1594,9 +1835,17 @@ mod tests {
 
         // 用 printpdf 读回验证页数与页尺寸
         let mut warnings = Vec::new();
-        let doc = printpdf::PdfDocument::parse(&bytes, &printpdf::PdfParseOptions::default(), &mut warnings)
-            .unwrap_or_else(|e| panic!("PDF 解析失败：{e}"));
-        assert_eq!(doc.page_count(), pages.len(), "PDF 页数应与 render_pages 一致");
+        let doc = printpdf::PdfDocument::parse(
+            &bytes,
+            &printpdf::PdfParseOptions::default(),
+            &mut warnings,
+        )
+        .unwrap_or_else(|e| panic!("PDF 解析失败：{e}"));
+        assert_eq!(
+            doc.page_count(),
+            pages.len(),
+            "PDF 页数应与 render_pages 一致"
+        );
 
         // 验证生成的 PDF 中所有 image 对象的 Interpolate 都被设为 true，且尺寸未被压缩降采样
         let lopdf_doc = lopdf::Document::load_mem(&bytes).unwrap();

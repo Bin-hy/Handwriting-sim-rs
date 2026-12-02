@@ -148,6 +148,10 @@ export interface UiParams {
   miswriteModeIndex: number;
   miswriteStrikeoutStyleIndex: number;
   text: string;
+  /** 是否识别 `$...$` / `$$...$$` 等 LaTeX 公式 */
+  mathEnabled: boolean;
+  /** 数学符号字体风格：0 常规 / 1 倾斜 / 2 粗体 / 3 工整 / 4 随意 */
+  mathSymbolStyleIndex: number;
   paragraphs: UiParagraph[];
   regions: UiRegion[];
   /** 图形标注（背景原始像素坐标，与 regions 同一坐标系） */
@@ -164,6 +168,23 @@ export interface PngPage {
   path: string;
   width: number;
   height: number;
+}
+
+export interface RenderWarning {
+  span?: [number, number] | null;
+  source: string;
+  kind: string;
+  message: string;
+}
+
+export interface PreviewResult {
+  pages: PngPage[];
+  warnings: RenderWarning[];
+}
+
+export interface ExportResult {
+  files: string[];
+  warnings: RenderWarning[];
 }
 
 export interface PresetItem {
