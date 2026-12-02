@@ -14,6 +14,7 @@ use handwrite_sim::core::models::{
 };
 use handwrite_sim::core::shapes::{ShapeKind, ShapeSpec};
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// 清理外来文本的特殊字符（与原 Slint 版 to_ui_spaces 一致）：
 /// WORD JOINER 移除，NBSP/FFA0 还原普通空格。
@@ -22,7 +23,7 @@ fn clean_text(s: &str) -> String {
         .replace(['\u{00a0}', '\u{ffa0}'], " ")
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(TS, Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiTextRunStyle {
     pub role_id: u32,
@@ -50,21 +51,21 @@ impl From<&TextRunStyle> for UiTextRunStyle {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(TS, Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct DocxImportOutput {
     pub paragraphs: Vec<UiParagraph>,
     pub doc_font_family: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(TS, Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentImportResult {
     pub pages: Vec<String>,
     pub regions: Vec<UiRegion>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(TS, Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiTextRun {
     pub text: String,
@@ -80,7 +81,7 @@ impl From<&TextRun> for UiTextRun {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(TS, Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiParagraph {
     pub text: String,
@@ -123,7 +124,7 @@ impl From<&Paragraph> for UiParagraph {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(TS, Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiHandwritingRole {
     pub id: u32,
@@ -176,7 +177,7 @@ impl From<&HandwritingRole> for UiHandwritingRole {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(TS, Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiRegion {
     /// 背景原始像素坐标
@@ -305,7 +306,7 @@ impl From<&TextRegion> for UiRegion {
 /// 与 core `ShapeSpec` 的差异只有两处（见冻结契约 §1/§3）：
 /// - `kind` 用扁平字符串 id（`"brace_left"` 等），core 元组变体由 `from_id` 映射；
 /// - `fill` 用 `"#RRGGBB"` 字符串，`None`/空 = 跟随主墨色。
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(TS, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiShape {
     /// 图元 id：line/arrow/polyline/rect/ellipse/triangle/
@@ -377,7 +378,7 @@ impl From<&ShapeSpec> for UiShape {
 }
 
 /// 前端表单状态镜像（camelCase JSON）。字段语义见 models.rs。
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(TS, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiParams {
     pub font_path: String,

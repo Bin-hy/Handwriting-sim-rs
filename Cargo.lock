@@ -6469,6 +6469,10 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "handwrite-shared",
+ "ts-rs",
+]
 
 [[package]]
 name = "y4m"

@@ -10,3 +10,5 @@ name = "xtask"
 path = "src/main.rs"
 
 [dependencies]
+handwrite-shared = { path = "../shared" }
+ts-rs = "12"
