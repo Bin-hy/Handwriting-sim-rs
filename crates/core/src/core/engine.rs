@@ -1328,10 +1328,30 @@ pub fn render_pages_with_warnings(
     DefaultEngine::new(seed).render_pages_with_warnings(params)
 }
 
-/// 便捷入口：导出 PDF（位图层方案，300 DPI）。
+/// PDF 页物理尺寸（mm）：参数显式给出纸张尺寸时用纸张尺寸，否则沿用 300 DPI 口径。
+fn page_size_mm(w_px: u32, h_px: u32, params: &HandwritingParams) -> (f32, f32) {
+    match (params.paper_width_mm, params.paper_height_mm) {
+        (Some(w), Some(h)) => (w, h),
+        _ => (
+            w_px as f32 * 25.4 / 300.0,
+            h_px as f32 * 25.4 / 300.0,
+        ),
+    }
+}
+
+/// 让位图铺满页面所需的等效 DPI。
+fn effective_dpi(w_px: u32, page_w_mm: f32) -> f32 {
+    if page_w_mm > 0.0 {
+        w_px as f32 / (page_w_mm / 25.4)
+    } else {
+        300.0
+    }
+}
+
+/// 便捷入口：导出 PDF（位图层方案）。
 ///
 /// 复用 `render_pages` 全分辨率渲染，逐页嵌入位图；
-/// 页物理尺寸 = 像素 @ 300 DPI（A4 扫描背景 2480×3508 → 恰好 A4 页）。
+/// 页物理尺寸优先使用参数中的纸张 mm，否则 = 像素 @ 300 DPI。
 pub fn export_pdf_with_warnings(
     params: &HandwritingParams,
     out_path: &Path,
@@ -1347,16 +1367,17 @@ pub fn export_pdf_with_warnings(
         let raw = printpdf::RawImage::from_dynamic_image(image::DynamicImage::ImageRgba8(page))
             .map_err(EngineError::Pdf)?;
         let id = doc.add_image(&raw);
+        let (page_w_mm, page_h_mm) = page_size_mm(w, h, params);
         let ops = vec![printpdf::Op::UseXobject {
             id,
             transform: printpdf::XObjectTransform {
-                dpi: Some(300.0),
+                dpi: Some(effective_dpi(w, page_w_mm)),
                 ..Default::default()
             },
         }];
         pdf_pages.push(printpdf::PdfPage::new(
-            printpdf::Mm(w as f32 * 25.4 / 300.0),
-            printpdf::Mm(h as f32 * 25.4 / 300.0),
+            printpdf::Mm(page_w_mm),
+            printpdf::Mm(page_h_mm),
             ops,
         ));
     }
@@ -1886,6 +1907,50 @@ mod tests {
             page.media_box.height.0
         );
         fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn export_pdf_uses_paper_size_mm() {
+        let Some(font) = system_font() else {
+            eprintln!("跳过：未找到系统 CJK 字体");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let bg = dir.path().join("bg.png");
+        let mut img = RgbImage::new(1000, 1414);
+        for px in img.pixels_mut() {
+            *px = Rgb([255, 255, 255]);
+        }
+        img.save(&bg).unwrap();
+
+        let mut params = make_params(&font, &bg);
+        params.text = "测试".into();
+        params.paper_width_mm = Some(210.0);
+        params.paper_height_mm = Some(297.0);
+
+        let out = dir.path().join("a4.pdf");
+        export_pdf(&params, &out, 1).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        let mut warnings = Vec::new();
+        let doc = printpdf::PdfDocument::parse(
+            &bytes,
+            &printpdf::PdfParseOptions::default(),
+            &mut warnings,
+        )
+        .unwrap();
+        let page = doc.pages.first().expect("至少一页");
+        let expect_w = 210.0_f32 * 72.0 / 25.4;
+        let expect_h = 297.0_f32 * 72.0 / 25.4;
+        assert!(
+            (page.media_box.width.0 - expect_w).abs() < 1.0,
+            "A4 页宽 {} pt，期望 {expect_w} pt",
+            page.media_box.width.0
+        );
+        assert!(
+            (page.media_box.height.0 - expect_h).abs() < 1.0,
+            "A4 页高 {} pt，期望 {expect_h} pt",
+            page.media_box.height.0
+        );
     }
 
     // =====================================================================
