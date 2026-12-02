@@ -1,5 +1,6 @@
 //! 渲染引擎核心模块。
 
+pub mod autofit;
 pub mod doc_render;
 pub mod docx_io;
 // pub(crate)：build_table_views 的入参 BodyElement 为 pub(crate) 类型（见 docx_io），

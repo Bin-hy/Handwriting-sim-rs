@@ -41,6 +41,17 @@ impl FontFace {
         Ok(Self { font, size, glyph_cache: Mutex::new(HashMap::new()) })
     }
 
+    /// 从内存字节加载字体（WASM / 未落盘上传场景）。
+    pub fn from_bytes(bytes: Vec<u8>, size: f32) -> Result<Self, String> {
+        let font = FontArc::try_from_vec(bytes).map_err(|e| format!("解析字体失败：{e}"))?;
+        Ok(Self { font, size, glyph_cache: Mutex::new(HashMap::new()) })
+    }
+
+    /// 字体是否包含该字符（.notdef 视为缺失）。
+    pub fn has_glyph(&self, ch: char) -> bool {
+        self.font.glyph_id(ch).0 != 0
+    }
+
     /// 字体颜色（用于日志/调试）。
     pub fn size(&self) -> f32 {
         self.size

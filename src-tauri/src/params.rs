@@ -397,6 +397,11 @@ pub struct UiParams {
     pub margin_bottom: f32,
     pub margin_left: f32,
     pub margin_right: f32,
+    /// 纸张物理尺寸（mm）；None = 旧行为：像素 @300 DPI
+    #[serde(default)]
+    pub paper_width_mm: Option<f32>,
+    #[serde(default)]
+    pub paper_height_mm: Option<f32>,
     /// #RRGGBB 文字颜色
     pub fill: String,
     /// 错字率 0~1（前端以百分比显示）
@@ -440,6 +445,8 @@ impl Default for UiParams {
             margin_bottom: d.bottom_margin,
             margin_left: d.left_margin,
             margin_right: d.right_margin,
+            paper_width_mm: None,
+            paper_height_mm: None,
             fill: "#000000".into(),
             miswrite_rate: d.miswrite_rate,
             miswrite_mode_index: 0,
@@ -739,6 +746,8 @@ impl UiParams {
             miswrite_strikeout_style: strikeout_style_of(self.miswrite_strikeout_style_index),
             end_chars: self.end_chars.clone(),
             start_chars: self.start_chars.clone(),
+            paper_width_mm: self.paper_width_mm,
+            paper_height_mm: self.paper_height_mm,
         })
     }
 
@@ -781,6 +790,8 @@ impl UiParams {
             roles: p.roles.iter().map(UiHandwritingRole::from).collect(),
             end_chars: p.end_chars.clone(),
             start_chars: p.start_chars.clone(),
+            paper_width_mm: p.paper_width_mm,
+            paper_height_mm: p.paper_height_mm,
             bounds_visible: false,
             bounds_color: "#4ca6a6".into(),
         }

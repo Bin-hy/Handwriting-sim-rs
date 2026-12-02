@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use handwrite_sim::core::{doc_render, docx_io, engine, models, presets};
+use handwrite_sim::core::{autofit, doc_render, docx_io, engine, models, presets};
 use params::UiParams;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -41,6 +41,14 @@ struct PngPage {
     path: String,
     width: u32,
     height: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoFitResult {
+    solution: autofit::LayoutSolution,
+    paper: autofit::PaperProfile,
+    font: autofit::FontProfile,
 }
 
 #[derive(Serialize)]
@@ -183,6 +191,40 @@ fn export_pdf(state: State<'_, AppState>, params: UiParams, path: String) -> Res
     let hp = checked_params(&params)?;
     let seed = state.seed.load(Ordering::SeqCst);
     engine::export_pdf(&hp, Path::new(path.trim()), seed).map_err(|e| e.to_string())
+}
+
+/// 标定字体/底稿并解算布局；字体与底稿未变化时核心会命中缓存。
+#[tauri::command(async)]
+fn auto_fit_layout(
+    font_path: String,
+    background_path: String,
+    text: String,
+    miswrite_rate: f32,
+) -> Result<AutoFitResult, String> {
+    let font_path = font_path.trim();
+    let background_path = background_path.trim();
+    if font_path.is_empty() {
+        return Err("请先选择字体".into());
+    }
+    if background_path.is_empty() {
+        return Err("请先选择底稿".into());
+    }
+
+    let font = autofit::calibrate_font_path(Path::new(font_path)).map_err(|e| e.to_string())?;
+    let paper = autofit::paper::find_paper_profile(Path::new(background_path))
+        .or_else(|| autofit::paper::detect_paper_path(Path::new(background_path)).ok())
+        .ok_or_else(|| "无法识别底稿几何".to_string())?;
+    let options = autofit::AutoFitOptions {
+        text_has_mixed_width: text.chars().any(|c| c.is_ascii() && !c.is_whitespace()),
+        miswrite_rate,
+        probe_px: 0.0,
+    };
+    let solution = autofit::solver::solve_layout(&autofit::AutoFitRequest {
+        font: &font,
+        paper: &paper,
+        options,
+    });
+    Ok(AutoFitResult { solution, paper, font })
 }
 
 /// 导入 docx：解析段落文本 + 对齐 + 首行缩进 + 富文本 Runs 与主字体名。
@@ -405,6 +447,7 @@ pub fn run() {
             render_preview,
             export_files,
             export_pdf,
+            auto_fit_layout,
             import_docx,
             import_document,
             list_presets,

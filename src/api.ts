@@ -6,6 +6,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  AutoFitResult,
   DocxImportOutput,
   DocumentImportResult,
   DownloadProgressPayload,
@@ -25,6 +26,9 @@ export const api = {
     invoke<string[]>("export_files", { params, dir }),
   exportPdf: (params: UiParams, path: string) =>
     invoke<void>("export_pdf", { params, path }),
+  /** 标定字体/底稿并解算布局（字体与底稿未变化时核心缓存命中） */
+  autoFitLayout: (fontPath: string, backgroundPath: string, text: string, miswriteRate: number) =>
+    invoke<AutoFitResult>("auto_fit_layout", { fontPath, backgroundPath, text, miswriteRate }),
   /** 返回 DocxImportOutput（段落文本、对齐、首行缩进 em、富文本 Runs 与检测到的文档字体） */
   importDocx: (path: string, fontSize: number) =>
     invoke<DocxImportOutput>("import_docx", { path, fontSize }),

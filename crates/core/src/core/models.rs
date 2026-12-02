@@ -482,6 +482,8 @@ pub enum ParamsError {
     NoLineSpacing,
     #[error("错字率必须在 0~1 之间：{value}")]
     MiswriteRate { value: f32 },
+    #[error("纸张物理尺寸必须同时提供且为有限正数")]
+    PaperSize,
 }
 
 /// 解析 `#RRGGBB` 颜色字符串（兼容不带 # 前缀的写法）。
@@ -557,6 +559,12 @@ pub struct HandwritingParams {
     // ---- 排版细节 ----
     pub end_chars: String,
     pub start_chars: String,
+
+    // ---- 纸张物理尺寸（PDF 导出用；None = 旧行为：像素 @300 DPI） ----
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper_width_mm: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper_height_mm: Option<f32>,
 }
 
 impl Default for HandwritingParams {
@@ -590,6 +598,8 @@ impl Default for HandwritingParams {
             miswrite_strikeout_style: StrikeoutStyle::Line,
             end_chars: "，。".to_string(),
             start_chars: String::new(),
+            paper_width_mm: None,
+            paper_height_mm: None,
         }
     }
 }
@@ -656,6 +666,11 @@ impl HandwritingParams {
         }
         if self.total_line_spacing() <= 0.0 {
             return Err(ParamsError::NoLineSpacing);
+        }
+        match (self.paper_width_mm, self.paper_height_mm) {
+            (None, None) => {}
+            (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {}
+            _ => return Err(ParamsError::PaperSize),
         }
         if !(0.0..=1.0).contains(&self.miswrite_rate) {
             return Err(ParamsError::MiswriteRate { value: self.miswrite_rate });
@@ -828,6 +843,38 @@ mod tests {
         assert!(matches!(p.validate(), Err(ParamsError::MiswriteRate { .. })));
         let p = HandwritingParams { miswrite_rate: 1.01, ..base };
         assert!(matches!(p.validate(), Err(ParamsError::MiswriteRate { .. })));
+    }
+
+    #[test]
+    fn validate_accepts_paper_size_only_as_positive_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let font = dir.path().join("font.ttf");
+        let bg = dir.path().join("bg.png");
+        std::fs::write(&font, b"dummy").unwrap();
+        std::fs::write(&bg, b"dummy").unwrap();
+        let base = HandwritingParams {
+            text: "你好".into(),
+            font_path: font.to_string_lossy().into_owned(),
+            background_path: bg.to_string_lossy().into_owned(),
+            ..HandwritingParams::default()
+        };
+        assert!(base.clone().validate().is_ok());
+
+        let ok = HandwritingParams {
+            paper_width_mm: Some(210.0),
+            paper_height_mm: Some(297.0),
+            ..base.clone()
+        };
+        assert!(ok.validate().is_ok());
+
+        for (w, h) in [(Some(210.0), None), (None, Some(297.0)), (Some(0.0), Some(297.0)), (Some(f32::NAN), Some(297.0))] {
+            let p = HandwritingParams {
+                paper_width_mm: w,
+                paper_height_mm: h,
+                ..base.clone()
+            };
+            assert!(matches!(p.validate(), Err(ParamsError::PaperSize)));
+        }
     }
 
     #[test]

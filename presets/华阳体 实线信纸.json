@@ -18,6 +18,8 @@
     "perturb_theta_sigma": 0.07,
     "end_chars": "，。",
     "start_chars": "",
-    "color": "#130e0b"
+    "color": "#130e0b",
+    "paper_width_mm": 210.0,
+    "paper_height_mm": 297.0
   }
 }

@@ -105,6 +105,12 @@ fn to_preset_map(params: &HandwritingParams) -> Map<String, Value> {
     m.insert("miswrite_strikeout_style".into(), json!(params.miswrite_strikeout_style.as_str()));
     m.insert("end_chars".into(), json!(params.end_chars));
     m.insert("start_chars".into(), json!(params.start_chars));
+    if let Some(w) = params.paper_width_mm {
+        m.insert("paper_width_mm".into(), json!(w));
+    }
+    if let Some(h) = params.paper_height_mm {
+        m.insert("paper_height_mm".into(), json!(h));
+    }
     m.insert("color".into(), json!(format!("#{:02x}{:02x}{:02x}", params.fill[0], params.fill[1], params.fill[2])));
     // 多角色配置（本版新增）：老版本预设无该字段时载入侧保持默认空表
     m.insert(
@@ -138,6 +144,8 @@ fn from_preset_map(data: &Map<String, Value>) -> Result<HandwritingParams, Prese
     if let Some(v) = num("perturb_theta_sigma") { p.perturb_theta_sigma = v; }
     if let Some(v) = str_("end_chars") { p.end_chars = v; }
     if let Some(v) = str_("start_chars") { p.start_chars = v; }
+    if let Some(v) = num("paper_width_mm") { p.paper_width_mm = Some(v); }
+    if let Some(v) = num("paper_height_mm") { p.paper_height_mm = Some(v); }
     if let Some(v) = num("miswrite_rate") { p.miswrite_rate = v; }
     if let Some(v) = str_("miswrite_rewrite_mode") {
         match crate::core::models::MiswriteMode::parse(&v) {
@@ -412,5 +420,25 @@ mod tests {
         let mixed = load(&bad).unwrap();
         assert_eq!(mixed.roles.len(), 1);
         assert_eq!(mixed.roles[0].name, "ok");
+    }
+
+    #[test]
+    fn preset_roundtrips_paper_size_and_tolerates_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preset.json");
+        let mut p = sample_params();
+        p.paper_width_mm = Some(210.0);
+        p.paper_height_mm = Some(297.0);
+        save(&p, &path).unwrap();
+
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.paper_width_mm, Some(210.0));
+        assert_eq!(loaded.paper_height_mm, Some(297.0));
+
+        let old = dir.path().join("old.json");
+        std::fs::write(&old, r#"{"version": 2, "params": {"font_size": 30, "unknown": 1}}"#).unwrap();
+        let legacy = load(&old).unwrap();
+        assert_eq!(legacy.paper_width_mm, None);
+        assert_eq!(legacy.paper_height_mm, None);
     }
 }
