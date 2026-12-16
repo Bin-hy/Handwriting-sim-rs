@@ -1,7 +1,7 @@
 //! wasm-bindgen 渲染外壳。
 //!
-//! 浏览器把字体/背景字节放进 [`MemoryProvider`]，再用 `UiParams` JSON 请求预览。
-//! 这里只做预览；PDF/PNG 打包与 PDF 导入在服务端完成。
+//! 浏览器把字体/背景字节放进 [`MemoryProvider`]，再用 `UiParams` JSON 请求预览或本地 PDF 导出。
+//! PNG 打包与 PDF 导入在服务端完成。
 
 use handwrite_sim::core::autofit::{
     self, AutoFitOptions, AutoFitOutput, AutoFitRequest, FontProfile, PaperProfile,
@@ -125,6 +125,34 @@ impl Renderer {
         set(&result, "pageCount", &JsValue::from_f64(plans.len() as f64))?;
         set(&result, "pages", &pages.into())?;
         Ok(result.into())
+    }
+
+    /// 逐页渲染并组装 300 DPI PDF 字节；每页完成后回调 `on_progress(currentPage, totalPages)`。
+    pub fn export_pdf(
+        &self,
+        params_json: &str,
+        seed: u64,
+        on_progress: &js_sys::Function,
+    ) -> Result<Vec<u8>, JsValue> {
+        let params = parse_params(params_json).map_err(|e| {
+            JsValue::from_str(&format!(
+                "EXPORT_PDF_FAILED: {}",
+                e.as_string().unwrap_or_else(|| "参数解析失败".to_string())
+            ))
+        })?;
+        handwrite_sim::core::pdf_stream::export_pdf_streaming_with(
+            &self.provider,
+            &params,
+            seed,
+            |current, total| {
+                let _ = on_progress.call2(
+                    &JsValue::UNDEFINED,
+                    &JsValue::from_f64(current as f64),
+                    &JsValue::from_f64(total as f64),
+                );
+            },
+        )
+        .map_err(|e| JsValue::from_str(&format!("EXPORT_PDF_FAILED: {e}")))
     }
 
     /// 本地解析 docx 段落，返回 `DocxImportOutput` JSON。

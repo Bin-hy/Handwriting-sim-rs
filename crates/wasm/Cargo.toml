@@ -9,7 +9,7 @@ description = "手写模拟器 WASM 渲染外壳"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-handwrite-sim = { path = "../core", default-features = false, features = ["wasm"] }
+handwrite-sim = { path = "../core", default-features = false, features = ["wasm", "pdf-stream"] }
 handwrite-shared = { path = "../shared" }
 wasm-bindgen = "0.2"
 js-sys = "0.3"
