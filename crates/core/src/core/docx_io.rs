@@ -35,6 +35,8 @@ pub(crate) struct ParaFmt {
     pub(crate) run_sz_half_pt: Option<u32>,
     /// 段落默认字体（来自 w:pPr）。
     pub(crate) font_family: Option<String>,
+    /// 段落底纹填充色（来自 `w:pPr/w:shd/@w:fill`）。
+    pub(crate) shd_fill: Option<String>,
 }
 
 /// 解析后的单个段落（直接格式 + 原始 Run 列表）。
@@ -103,6 +105,8 @@ struct StyleDef {
     first_line_twips: Option<i32>,
     /// 样式默认 run 字号（`w:rPr/w:sz`，半磅）。
     sz_half_pt: Option<u32>,
+    /// 样式默认 run 字体（`w:rPr/w:rFonts`）。
+    font_family: Option<String>,
 }
 
 /// 从 docx 文件读取段落（忽略空段），对齐/首行缩进还原，并提取 Run 级富文本样式与标签。
@@ -129,10 +133,23 @@ pub fn load_paragraphs_from_bytes(bytes: &[u8], font_size: f32) -> Result<Vec<Pa
             BodyElement::Table(_) => None,
         })
         .collect();
-    let (styles, doc_defaults_sz) = parse_styles(&styles_xml);
+    let (styles, doc_defaults_sz, doc_defaults_font) = parse_styles(&styles_xml);
 
     let mut result = Vec::new();
-    for parsed in parsed_paras {
+    for mut parsed in parsed_paras {
+        // 样式字体继承：run 直接格式 > 段落样式链 > Normal > docDefaults。
+        // Word 正文常把字体写在 styles.xml，不继承的话印刷体 run 会没有 font_family，
+        // 渲染时回退到 params.font_path（手写主字体），整篇看起来都像手写体。
+        if let Some(style_font) = resolve_paragraph_font(&parsed.fmt, &styles, doc_defaults_font.as_deref()) {
+            for r in &mut parsed.runs {
+                if r.style.font_family.is_none() {
+                    r.style.font_family = Some(style_font.clone());
+                }
+            }
+            if parsed.fmt.font_family.is_none() {
+                parsed.fmt.font_family = Some(style_font);
+            }
+        }
         // 展开标签语法（如 {{手写:内容}}）
         let mut runs = Vec::new();
         for r in parsed.runs {
@@ -372,7 +389,8 @@ impl StyleRegistry {
         let trimmed = val.trim();
         if let Some(rgb) = parse_hex_color(trimmed) {
             style.fill = Some(rgb);
-            if style.highlight.is_none() && rgb != [0, 0, 0] {
+            // 近黑色（如 #333333、#404040 等模板正文色）视同黑色印刷正文，不分配手写角色
+            if style.highlight.is_none() && !is_near_black(rgb) {
                 let key = format!("color:{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
                 let role_id = self.get_or_register(&key);
                 style.role_id = role_id;
@@ -388,6 +406,8 @@ struct RawRunProps {
     font_family: Option<String>,
     highlight: Option<String>,
     color: Option<String>,
+    /// 底纹填充色（`w:shd/@w:fill`，等价于高亮背景）。
+    shd_fill: Option<String>,
 }
 
 impl RawRunProps {
@@ -401,12 +421,53 @@ impl RawRunProps {
                 style.fill = Some(rgb);
             }
         }
-        if let Some(ref hl_val) = self.highlight {
-            registry.apply_highlight(hl_val, style);
+        let highlight = self
+            .highlight
+            .clone()
+            .or_else(|| self.shd_fill.as_deref().and_then(shd_fill_to_highlight));
+        if let Some(hl_val) = highlight {
+            registry.apply_highlight(&hl_val, style);
         } else if let Some(ref color_val) = self.color {
             registry.apply_color(color_val, style);
         }
     }
+}
+
+/// 把底纹填充色映射为等价的高亮名（标准 Word 高亮色）或 `#rrggbb`；
+/// `auto` / 空 / 纯白视为无底纹，灰阶映射到灰色高亮（印刷体）。
+fn shd_fill_to_highlight(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let rgb = parse_hex_color(trimmed)?;
+    if rgb == [255, 255, 255] {
+        return None;
+    }
+    if rgb == [0, 0, 0] {
+        return Some("black".to_string());
+    }
+    if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
+        let name = if rgb[0] < 0x40 { "darkGray" } else { "lightGray" };
+        return Some(name.to_string());
+    }
+    let lower = format!("{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+    let name = match lower.as_str() {
+        "ffff00" => "yellow",
+        "00ff00" => "green",
+        "00ffff" => "cyan",
+        "ff00ff" => "magenta",
+        "0000ff" => "blue",
+        "ff0000" => "red",
+        "000080" => "darkBlue",
+        "008080" => "darkCyan",
+        "008000" => "darkGreen",
+        "800080" => "darkMagenta",
+        "800000" => "darkRed",
+        "808000" => "darkYellow",
+        _ => return Some(format!("#{lower}")),
+    };
+    Some(name.to_string())
 }
 
 /// 解析 6 位十六进制 RGB 颜色值（支持可选前导 #，忽略 "auto"）。
@@ -425,6 +486,11 @@ fn parse_hex_color(val: &str) -> Option<[u8; 3]> {
     let g = u8::from_str_radix(&s[2..4], 16).ok()?;
     let b = u8::from_str_radix(&s[4..6], 16).ok()?;
     Some([r, g, b])
+}
+
+/// 近黑的深灰（模板正文常见 #333333 / #404040），按黑色印刷体处理。
+fn is_near_black(rgb: [u8; 3]) -> bool {
+    rgb[0] <= 0x40 && rgb[1] <= 0x40 && rgb[2] <= 0x40
 }
 
 /// 解析标签中的角色/样式配置。
@@ -577,13 +643,14 @@ fn handle_r_pr_tag(
                 raw.color = Some(v);
             }
         }
+        b"shd" => {
+            if let Some(v) = attr_val(e, "fill") {
+                raw.shd_fill = Some(v);
+            }
+        }
         b"rFonts" => {
-            let font = attr_val(e, "eastAsia")
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| attr_val(e, "ascii").filter(|s| !s.trim().is_empty()))
-                .or_else(|| attr_val(e, "hAnsi").filter(|s| !s.trim().is_empty()));
-            if font.is_some() {
-                raw.font_family = font;
+            if let Some(font) = read_rfonts(e, false) {
+                raw.font_family = Some(font);
             }
         }
         _ => {}
@@ -607,17 +674,33 @@ fn handle_p_pr_tag(e: &quick_xml::events::BytesStart, fmt: &mut ParaFmt) {
             read_ind_attrs(e, fmt);
         }
         b"rFonts" => {
-            let font = attr_val(e, "eastAsia")
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| attr_val(e, "ascii").filter(|s| !s.trim().is_empty()))
-                .or_else(|| attr_val(e, "hAnsi").filter(|s| !s.trim().is_empty()))
-                .or_else(|| attr_val(e, "cs").filter(|s| !s.trim().is_empty()));
-            if font.is_some() {
-                fmt.font_family = font;
+            if let Some(font) = read_rfonts(e, true) {
+                fmt.font_family = Some(font);
+            }
+        }
+        b"shd" => {
+            if let Some(v) = attr_val(e, "fill") {
+                fmt.shd_fill = Some(v);
             }
         }
         _ => {}
     }
+}
+
+/// 从 `w:rFonts` 读取字体族名：优先 eastAsia，其次 ascii / hAnsi（段落属性再回退 cs）。
+fn read_rfonts(e: &quick_xml::events::BytesStart, include_cs: bool) -> Option<String> {
+    let font = attr_val(e, "eastAsia")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| attr_val(e, "ascii").filter(|s| !s.trim().is_empty()))
+        .or_else(|| attr_val(e, "hAnsi").filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            if include_cs {
+                attr_val(e, "cs").filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        });
+    font.map(|s| s.trim().to_string())
 }
 
 /// 解析 document.xml，返回 body 元素流（段落与表格按文档顺序交错）。
@@ -918,6 +1001,11 @@ fn flush_pending_run(
     if cur_run_props.font_family.is_none() && cur_fmt.font_family.is_some() {
         cur_run_props.font_family = cur_fmt.font_family.clone();
     }
+    if cur_run_props.highlight.is_none() && cur_run_props.shd_fill.is_none() {
+        if let Some(ref fill) = cur_fmt.shd_fill {
+            cur_run_props.shd_fill = Some(fill.clone());
+        }
+    }
     cur_run_props.apply_to(&mut style, registry);
     cur_runs.push(TextRun::new(std::mem::take(cur_run_text), style));
 }
@@ -950,12 +1038,13 @@ fn attr_val(e: &quick_xml::events::BytesStart, name: &str) -> Option<String> {
     None
 }
 
-/// 解析 styles.xml，返回 (样式列表, docDefaults 默认字号半磅)。
-fn parse_styles(xml: &Option<String>) -> (Vec<StyleDef>, Option<u32>) {
+/// 解析 styles.xml，返回 (样式列表, docDefaults 默认字号半磅, docDefaults 默认字体)。
+fn parse_styles(xml: &Option<String>) -> (Vec<StyleDef>, Option<u32>, Option<String>) {
     let mut styles = Vec::new();
     let mut doc_defaults_sz = None;
+    let mut doc_defaults_font: Option<String> = None;
     let Some(xml) = xml.as_deref() else {
-        return (styles, doc_defaults_sz);
+        return (styles, doc_defaults_sz, doc_defaults_font);
     };
 
     let mut reader = Reader::from_str(xml);
@@ -983,7 +1072,20 @@ fn parse_styles(xml: &Option<String>) -> (Vec<StyleDef>, Option<u32>) {
                         first_line_chars: None,
                         first_line_twips: None,
                         sz_half_pt: None,
+                        font_family: None,
                     });
+                }
+                b"rFonts" if in_style_r_pr => {
+                    if let Some(s) = cur.as_mut() {
+                        if s.font_family.is_none() {
+                            s.font_family = read_rfonts(&e, false);
+                        }
+                    }
+                }
+                b"rFonts" if in_r_pr => {
+                    if doc_defaults_font.is_none() {
+                        doc_defaults_font = read_rfonts(&e, false);
+                    }
                 }
                 b"pPr" if in_style => in_style_p_pr = true,
                 b"rPr" if in_style => in_style_r_pr = true,
@@ -1029,6 +1131,18 @@ fn parse_styles(xml: &Option<String>) -> (Vec<StyleDef>, Option<u32>) {
                         doc_defaults_sz = doc_defaults_sz.or(v);
                     }
                 }
+                b"rFonts" if in_style_r_pr => {
+                    if let Some(s) = cur.as_mut() {
+                        if s.font_family.is_none() {
+                            s.font_family = read_rfonts(&e, false);
+                        }
+                    }
+                }
+                b"rFonts" if in_r_pr => {
+                    if doc_defaults_font.is_none() {
+                        doc_defaults_font = read_rfonts(&e, false);
+                    }
+                }
                 _ => {}
             },
             Ok(Event::End(e)) => match local_name(e.name().as_ref().as_bytes()) {
@@ -1048,11 +1162,11 @@ fn parse_styles(xml: &Option<String>) -> (Vec<StyleDef>, Option<u32>) {
                 _ => {}
             },
             Ok(Event::Eof) => break,
-            Err(_) => break, // styles.xml 解析失败时降级为无样式（仅影响缩进/字号回退）
+            Err(_) => break, // styles.xml 解析失败时降级为无样式（仅影响缩进/字号/字体回退）
             _ => {}
         }
     }
-    (styles, doc_defaults_sz)
+    (styles, doc_defaults_sz, doc_defaults_font)
 }
 
 /// 对齐：CENTER/RIGHT 特殊，其余（both/justify/distribute/left/...）归 left（与 Python 一致）。
@@ -1095,6 +1209,37 @@ fn style_chain_first_line_chars(start: &str, styles: &[StyleDef]) -> Option<i32>
     style_chain(start, styles)
         .into_iter()
         .find_map(|s| s.first_line_chars)
+}
+
+/// 沿样式链取首个非空字体名。
+fn style_chain_font(start: &str, styles: &[StyleDef]) -> Option<String> {
+    style_chain(start, styles).into_iter().find_map(|s| {
+        s.font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+/// 段落字体探测。级联：段落直接格式 > 段落样式链（沿 based_on）> Normal > docDefaults。
+fn resolve_paragraph_font(
+    fmt: &ParaFmt,
+    styles: &[StyleDef],
+    doc_defaults_font: Option<&str>,
+) -> Option<String> {
+    if let Some(font) = fmt.font_family.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+        return Some(font.to_string());
+    }
+    if let Some(ref id) = fmt.style_id {
+        if let Some(font) = style_chain_font(id, styles) {
+            return Some(font);
+        }
+    }
+    if let Some(font) = style_chain_font("Normal", styles) {
+        return Some(font);
+    }
+    doc_defaults_font.map(str::trim).filter(|f| !f.is_empty()).map(ToString::to_string)
 }
 
 /// 文档字号探测（pt）。级联：run 直接格式 > 段落样式链（沿 based_on）> Normal > docDefaults > 12。
@@ -1648,6 +1793,98 @@ mod tests {
         assert_eq!(paras[1].runs.len(), 1);
         assert_eq!(paras[1].runs[0].text, "仿宋正文");
         assert_eq!(paras[1].runs[0].style.font_family.as_deref(), Some("仿宋_GB2312"));
+    }
+
+    #[test]
+    fn test_docx_styles_doc_defaults_font_resolves_for_mixed_mode() {
+        // Word 正文常把字体只写在 styles.xml 的 docDefaults 里；
+        // 混合模式下印刷体 run 也必须拿到字体名，否则渲染会回退到手写主字体。
+        let document_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>题干未高亮</w:t></w:r><w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t>答案高亮</w:t></w:r></w:p></w:body></w:document>"#;
+        let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:eastAsia="宋体" w:hAnsi="Calibri"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("styles-docdefaults-font.docx");
+        std::fs::write(&path, zip_docx(document_xml.as_bytes(), Some(styles_xml.as_bytes()))).unwrap();
+        let paras = load_paragraphs(&path, 36.0).unwrap();
+        assert_eq!(paras.len(), 1);
+        assert_eq!(paras[0].runs[0].style.font_family.as_deref(), Some("宋体"));
+        assert_eq!(paras[0].runs[0].style.role_id, 1);
+        assert!(paras[0].runs[0].style.printed);
+        assert_eq!(paras[0].runs[1].style.font_family.as_deref(), Some("宋体"));
+        assert_eq!(paras[0].runs[1].style.highlight.as_deref(), Some("yellow"));
+        assert_eq!(paras[0].runs[1].style.role_id, 2);
+        assert!(!paras[0].runs[1].style.printed);
+        assert_eq!(detect_doc_font_family(&paras).as_deref(), Some("宋体"));
+    }
+
+    #[test]
+    fn test_docx_styles_font_chain_and_run_override() {
+        let document_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="MyPara"/></w:pPr><w:r><w:t>样式继承</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="MyPara"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="黑体"/></w:rPr><w:t>直接格式</w:t></w:r></w:p><w:p><w:r><w:t>默认字体</w:t></w:r></w:p></w:body></w:document>"#;
+        let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:eastAsia="宋体"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:styleId="Base"><w:rPr><w:rFonts w:eastAsia="仿宋"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="MyPara"><w:basedOn w:val="Base"/></w:style></w:styles>"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("styles-font-chain.docx");
+        std::fs::write(&path, zip_docx(document_xml.as_bytes(), Some(styles_xml.as_bytes()))).unwrap();
+        let paras = load_paragraphs(&path, 36.0).unwrap();
+        assert_eq!(paras.len(), 3);
+        assert_eq!(paras[0].runs[0].style.font_family.as_deref(), Some("仿宋"));
+        assert_eq!(paras[1].runs[0].style.font_family.as_deref(), Some("黑体"));
+        assert_eq!(paras[2].runs[0].style.font_family.as_deref(), Some("宋体"));
+    }
+
+    #[test]
+    fn test_docx_run_shading_fill_activates_mixed_mode() {
+        let document_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>题干未标记</w:t></w:r><w:r><w:rPr><w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/></w:rPr><w:t>底纹填空</w:t></w:r></w:p></w:body></w:document>"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run-shd.docx");
+        std::fs::write(&path, zip_docx(document_xml.as_bytes(), None)).unwrap();
+        let paras = load_paragraphs(&path, 36.0).unwrap();
+        assert_eq!(paras.len(), 1);
+        assert_eq!(paras[0].runs[0].style.role_id, 1);
+        assert!(paras[0].runs[0].style.printed);
+        assert_eq!(paras[0].runs[1].style.highlight.as_deref(), Some("yellow"));
+        assert_eq!(paras[0].runs[1].style.role_id, 2);
+        assert!(!paras[0].runs[1].style.printed);
+    }
+
+    #[test]
+    fn test_docx_paragraph_shading_fill_activates_mixed_mode() {
+        let document_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/></w:pPr><w:r><w:t>底纹段落</w:t></w:r></w:p><w:p><w:r><w:t>普通段落</w:t></w:r></w:p></w:body></w:document>"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("para-shd.docx");
+        std::fs::write(&path, zip_docx(document_xml.as_bytes(), None)).unwrap();
+        let paras = load_paragraphs(&path, 36.0).unwrap();
+        assert_eq!(paras.len(), 2);
+        assert_eq!(paras[0].runs[0].style.highlight.as_deref(), Some("yellow"));
+        assert_eq!(paras[0].runs[0].style.role_id, 2);
+        assert!(!paras[0].runs[0].style.printed);
+        assert_eq!(paras[1].runs[0].style.role_id, 1);
+        assert!(paras[1].runs[0].style.printed);
+    }
+
+    #[test]
+    fn test_docx_near_black_color_stays_printed_in_mixed_mode() {
+        let document_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:rPr><w:color w:val="333333"/></w:rPr><w:t>深灰正文</w:t></w:r><w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t>黄色填空</w:t></w:r></w:p></w:body></w:document>"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("near-black-color.docx");
+        std::fs::write(&path, zip_docx(document_xml.as_bytes(), None)).unwrap();
+        let paras = load_paragraphs(&path, 36.0).unwrap();
+        assert_eq!(paras[0].runs[0].style.fill, Some([0x33, 0x33, 0x33]));
+        assert_eq!(paras[0].runs[0].style.role_id, 1);
+        assert!(paras[0].runs[0].style.printed);
+        assert_eq!(paras[0].runs[1].style.highlight.as_deref(), Some("yellow"));
+        assert_eq!(paras[0].runs[1].style.role_id, 2);
+        assert!(!paras[0].runs[1].style.printed);
+    }
+
+    #[test]
+    fn test_docx_white_shading_is_ignored() {
+        let document_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:rPr><w:shd w:val="clear" w:color="auto" w:fill="FFFFFF"/></w:rPr><w:t>白底纹</w:t></w:r></w:p></w:body></w:document>"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("white-shd.docx");
+        std::fs::write(&path, zip_docx(document_xml.as_bytes(), None)).unwrap();
+        let paras = load_paragraphs(&path, 36.0).unwrap();
+        assert_eq!(paras[0].runs[0].style.highlight, None);
+        assert_eq!(paras[0].runs[0].style.role_id, 0);
+        assert!(!paras[0].runs[0].style.printed);
     }
 
     #[test]

@@ -50,6 +50,9 @@ pub struct PresetAsset {
 pub struct AssetManifest {
     pub version: u32,
     pub fonts: Vec<FontAsset>,
+    /// 印刷体兜底字体；与手写字体 `fonts` 分离，不进入手写字体选择器。
+    #[serde(default)]
+    pub print_fonts: Vec<FontAsset>,
     pub backgrounds: Vec<BackgroundAsset>,
     pub presets: Vec<PresetAsset>,
 }
