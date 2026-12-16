@@ -1799,6 +1799,7 @@ version = "0.6.1"
 dependencies = [
  "ab_glyph",
  "fast_image_resize",
+ "flate2",
  "image",
  "lopdf 0.46.0",
  "pdfium-render",

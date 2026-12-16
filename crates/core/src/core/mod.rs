@@ -11,6 +11,8 @@ pub mod font;
 pub mod layout;
 pub mod models;
 pub mod perturb;
+#[cfg(feature = "pdf-stream")]
+pub mod pdf_stream;
 pub mod plan;
 pub mod presets;
 pub mod resource;

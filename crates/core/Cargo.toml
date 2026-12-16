@@ -16,6 +16,7 @@ native = ["pdfium", "parallel", "pdf-export"]
 pdfium = ["dep:pdfium-render"]
 parallel = ["fast_image_resize/rayon"]
 pdf-export = ["dep:printpdf", "dep:lopdf"]
+pdf-stream = ["dep:lopdf", "dep:flate2"]
 wasm = []
 
 # ---------------------------------------------------------------------------
@@ -40,6 +41,7 @@ quick-xml = "0.42"
 # PDF 导出：位图层方案（MIT；禁用默认 html feature 避开 azul 依赖树）
 printpdf = { version = "0.12", default-features = false, features = ["images"], optional = true }
 lopdf = { version = "0.46", optional = true }
+flate2 = { version = "1", optional = true }
 # 预览降采样：SIMD 加速重采样（image::imageops::resize 对千万像素级输入极慢，
 # 32MP 背景 Lanczos3 实测 80s；本库同滤镜毫秒级）。rayon 开启多线程。
 fast_image_resize = { version = "6" }
